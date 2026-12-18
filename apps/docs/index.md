@@ -30,10 +30,9 @@
 - [开源协议](/docs/business/license)
 - [商务合作](/docs/business/business)
 
-## 支持与安全
+## 安全说明
 
 - [漏洞提交](/docs/support/security)
-- [赞助支持](/docs/support/sponsor)
 
 ## 项目进度
 
