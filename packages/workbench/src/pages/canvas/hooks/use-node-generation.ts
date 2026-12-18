@@ -448,6 +448,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 throw new ModelExecutionError("MODEL_CONFIG_MISSING");
             }
 
+            const sourceNodeDefinitionSignal = getNodeDefinitionSignal(sourceNode.type);
             // useBuiltinPanel.writeBackToSelf reuses built-in generation while writing the result back to the plugin node.
             // Image mode currently supports display-only nodes such as panoramas, with a useBuiltinPanel.promptPrefix.
             const builtinPanel = definition?.useBuiltinPanel;
@@ -460,9 +461,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 const scale = inferMediaScale(generationConfig.size);
                 const imageConfig = fixedRatio ? { ...generationConfig, size: computeMediaSize(scale === "auto" ? "2k" : scale, fixedRatio) } : generationConfig;
                 const context = buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, fullPrompt, commandContext.scope);
-                const nodeDefSignal = getNodeDefinitionSignal(sourceNode.type);
                 setRunningNodeId(nodeId);
-                const controller = startGenerationRequest(nodeId, nodeId, nodeId, new AbortController(), AbortSignal.any([commandContext.signal, context.signal, ...(nodeDefSignal ? [nodeDefSignal] : [])]));
+                const controller = startGenerationRequest(nodeId, nodeId, nodeId, new AbortController(), AbortSignal.any([commandContext.signal, context.signal, ...(sourceNodeDefinitionSignal ? [sourceNodeDefinitionSignal] : [])]));
                 generationRequestsRef.current.get(nodeId)!.mediaTarget = { type: sourceNode.type, revision: session.getSnapshot().revision };
                 let accepted = false;
                 let interruptedReason: string | undefined;
@@ -488,7 +488,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     if (!applied) throw new PluginError("PLUGIN_INACTIVE");
                     if (panel && getNodeDefinition(sourceNode.type) === definition) panel.close();
                 } catch (error) {
-                    if (nodeDefSignal?.aborted || (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE")) {
+                    if (sourceNodeDefinitionSignal?.aborted || (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE")) {
                         interruptedReason = "所属插件已停用，生成已中断";
                     }
                     if (!accepted && !controller.signal.aborted && !isGenerationCanceled(error) && getNodeDefinition(sourceNode.type) === definition) {
@@ -521,7 +521,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             const rootId = target.id;
             const effectivePrompt = generationContext.prompt;
             setRunningNodeId(nodeId);
-            const controller = startGenerationRequest(nodeId, nodeId, nodeId, new AbortController(), AbortSignal.any([commandContext.signal, generationContext.signal, ...(sourceResource ? [sourceResource.signal] : [])]));
+            const controller = startGenerationRequest(nodeId, nodeId, nodeId, new AbortController(), AbortSignal.any([commandContext.signal, generationContext.signal, ...(sourceResource ? [sourceResource.signal] : []), ...(sourceNodeDefinitionSignal ? [sourceNodeDefinitionSignal] : [])]));
             const begin = (metadata: CanvasNodeMetadata) => {
                 const changes = { status: NODE_STATUS_LOADING, errorDetails: undefined, tasks: undefined, prompt: effectivePrompt, composerContent: prompt, ...metadata };
                 if (rootId === nodeId) {
@@ -757,7 +757,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     releaseWebSubmission(rootId, webVideoSubmissionId);
                     throw error;
                 }
-                if (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
+                if (sourceNodeDefinitionSignal?.aborted || (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE")) {
                     interruptedReason = interruptedReason ?? "所属插件已停用，生成已中断";
                 }
                 if (errorReported || isNodeGenerationErrorReported(error) || resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;

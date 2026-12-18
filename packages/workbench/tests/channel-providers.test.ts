@@ -1491,6 +1491,30 @@ test("D1 真实面板卸载/切焦点回归：已有图图生图切焦点与关�
         delete (globalThis as Record<string, unknown>)[customNodeKey];
     });
 
+    // 注册自定义 writeBackToSelf: false 插件节点（不注册 nodeResources，模型提供方独立保持启用）
+    const downstreamNodeKey = `__mockDownstreamNode_${Math.random().toString(36).slice(2)}`;
+    (globalThis as Record<string, unknown>)[downstreamNodeKey] = {
+        point: points.nodes,
+        id: "d1-downstream:card",
+        value: {
+            type: "d1-downstream:card",
+            title: "下游生成卡片",
+            defaultSize: { width: 320, height: 180 },
+            useBuiltinPanel: { mode: "image", writeBackToSelf: false },
+            Content: () => null,
+        },
+    };
+    const downstreamNodePkg: PluginPackage = {
+        name: "canvas-plugin-d1-downstream",
+        version: "1.0.0",
+        infiniteCanvas: { id: "d1-downstream", name: "下游卡片插件", client: "dist/client.js" },
+    };
+    await activateSource(downstreamNodePkg, `export default { contributions: [globalThis[${JSON.stringify(downstreamNodeKey)}]] };`);
+    t.after(async () => {
+        await deactivatePlugin("d1-downstream");
+        delete (globalThis as Record<string, unknown>)[downstreamNodeKey];
+    });
+
     const provCh = createModelChannel({ id: "ch-d1", name: "D1 算力", baseUrl: "http://127.0.0.1:8188", providerId: "d1-engine:provider", groups: [] });
     const provModel = encodeProviderModel(provCh.id, "wf-i2i");
     useConfigStore.setState({
@@ -1524,8 +1548,17 @@ test("D1 真实面板卸载/切焦点回归：已有图图生图切焦点与关�
         height: 180,
         metadata: { model: provModel, composerContent: "雪山木屋" },
     };
+    const downstreamNode: CanvasNodeData = {
+        id: "d1-downstream-node",
+        type: "d1-downstream:card",
+        title: "下游卡片节点",
+        position: { x: 100, y: 1200 },
+        width: 320,
+        height: 180,
+        metadata: { model: provModel, composerContent: "森林日出" },
+    };
 
-    const { session } = createCanvasSessionFixture("proj-d1-panel", [srcNode, blankNode, panoNode]);
+    const { session } = createCanvasSessionFixture("proj-d1-panel", [srcNode, blankNode, panoNode, downstreamNode]);
     let currentPanel: ReturnType<ReturnType<typeof createNodePanelSelection>["capture"]> = null;
     let triggerDialogNodeId!: React.Dispatch<React.SetStateAction<string | null>>;
     let latestHost!: ReturnType<typeof usePluginHost>;
@@ -1688,6 +1721,33 @@ test("D1 真实面板卸载/切焦点回归：已有图图生图切焦点与关�
     assert.equal(panoAbortObserved, true, "deactivating writeBackToSelf node plugin must immediately abort generation");
     await waitForNodeStatus("d1-pano-node", (n) => n?.metadata?.status === "error");
     assert.match(session.getSnapshot().nodes.find((n) => n.id === "d1-pano-node")?.metadata?.errorDetails ?? "", /所属插件已停用/);
+
+    // --- 4b. 边界保护：useBuiltinPanel.writeBackToSelf: false 且无 nodeResources 的自定义插件节点，生成中停用源节点插件立即中止且拒收迟到图片 ---
+    await act(async () => { triggerDialogNodeId("d1-downstream-node"); });
+    const downstreamStarted = deferred<void>();
+    const downstreamLateResolve = deferred<string[]>();
+    let downstreamSignal: AbortSignal | undefined;
+    activeHandler = async (input) => {
+        downstreamSignal = input.signal;
+        downstreamStarted.resolve();
+        // 故意忽略 abort 并等待外部放行模拟迟到响应，验证宿主严格中止并拒写 storageKey
+        return downstreamLateResolve.promise;
+    };
+    await act(async () => { findButtonByAria("生成")!.click(); });
+    await downstreamStarted.promise;
+    const downstreamOutId = currentPanel!.nodeId;
+    assert.notEqual(downstreamOutId, "d1-downstream-node", "writeBackToSelf: false must create downstream output node");
+    assert.equal(session.getSnapshot().nodes.find((n) => n.id === downstreamOutId)?.metadata?.status, "loading");
+    assert.equal(downstreamSignal?.aborted, false);
+    await deactivatePlugin("d1-downstream");
+    assert.equal(downstreamSignal?.aborted, true, "deactivating writeBackToSelf: false source node plugin must immediately abort provider signal");
+    downstreamLateResolve.resolve([PNG_DATA_URL]);
+    await waitForNodeStatus(downstreamOutId, (n) => n?.metadata?.status !== "loading");
+    const downstreamOutAfter = session.getSnapshot().nodes.find((n) => n.id === downstreamOutId)!;
+    assert.equal(downstreamOutAfter.metadata?.status, "error");
+    assert.match(downstreamOutAfter.metadata?.errorDetails ?? "", /所属插件已停用/);
+    assert.equal(downstreamOutAfter.metadata?.storageKey, undefined, "aborted downstream output node must NOT accept late storageKey");
+    assert.equal(downstreamOutAfter.metadata?.images?.[0]?.status, "error");
 
     // --- 3c. 边界保护：切换项目关闭旧会话仍正常中止 ---
     await act(async () => { triggerDialogNodeId("d1-src-img"); });
