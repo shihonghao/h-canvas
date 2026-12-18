@@ -10,7 +10,7 @@ import type { PluginAgentTool } from "./types";
 import { projectDomainDeclarationSchema, type PluginProjectDomainDeclaration, type PluginScopeKind } from "@infinite-canvas/shared/plugins";
 import { canvasDocumentOpSchema } from "@infinite-canvas/shared/canvas/ops/apply";
 import { modelCapabilities, type CallScript } from "@infinite-canvas/shared/models";
-import type { PluginSyncTransport, ResourcesCapability } from "./types";
+import type { PluginChannelProvider, PluginSyncTransport, ResourcesCapability } from "./types";
 import { syncTransportFieldKeySchema, syncTransportIdSchema } from "@infinite-canvas/shared/workspace-config";
 
 const callback = z.custom<(...args: any[]) => any>((value) => typeof value === "function");
@@ -52,6 +52,18 @@ export const syncTransports = point<PluginSyncTransport>("sync-transports", "wor
     fields: z.array(transportField).refine((fields) => new Set(fields.map((field) => field.key)).size === fields.length),
     test: callback, open: callback,
 }).strict());
+export const channelProviders = point<PluginChannelProvider>("channel-providers", "workspace", z.object({
+    title: title.min(1),
+    description: z.string().optional(),
+    icon: z.unknown().optional(),
+    createDefaultChannel: callback.optional(),
+    authMode: z.enum(["required", "optional", "managed"]),
+    listModels: callback,
+    subscribe: callback.optional(),
+    validateModel: callback.optional(),
+    Editor: component,
+    generateImages: callback.optional(),
+}).strict() as z.ZodType<PluginChannelProvider>);
 export const resources = defineCapability<ResourcesCapability>({
     id: "builtin:resources", scope: "workspace",
     methods: {

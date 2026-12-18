@@ -3,6 +3,7 @@ import { sha256 } from "./utils/sha256.js";
 import type { ModelCapability } from "./models.js";
 import { modelCapabilities } from "./models.js";
 import type { AgentModelSettings } from "./model-execution.js";
+import { pluginJsonSchema } from "./plugins.js";
 
 export type ModelListFormat = "openai" | "gemini";
 
@@ -56,6 +57,14 @@ export type ModelChannel = {
      * 按密钥独立管理的模型分组。
      */
     groups: ModelGroup[];
+    /**
+     * 渠道提供方插件贡献 ID；缺省为内置标准渠道。
+     */
+    providerId?: string;
+    /**
+     * 渠道提供方的非敏感公开配置（严禁保存密钥或令牌）。
+     */
+    providerConfig?: Record<string, unknown>;
 };
 
 export type ChannelSnapshot = { channels: ModelChannel[] };
@@ -65,8 +74,14 @@ export function modelConnectionFingerprint(token: string, channel: ModelChannel,
     return sha256(new TextEncoder().encode(JSON.stringify([token, channel.id, channel.baseUrl, group.id, group.apiKey])).buffer);
 }
 
+const providerConfigSchema = z.custom<Record<string, unknown>>(
+    (value) => value !== null && typeof value === "object" && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null),
+).pipe(z.record(pluginJsonSchema));
+
 export const channelsSchema = z.array(z.object({
     id: z.string(), name: z.string(), baseUrl: z.string(),
+    providerId: z.string().min(1).optional(),
+    providerConfig: providerConfigSchema.optional(),
     groups: z.array(z.object({
         id: z.string(), name: z.string(), apiKey: z.string(), hasApiKey: z.boolean().optional(),
         models: z.array(z.object({

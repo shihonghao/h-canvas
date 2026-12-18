@@ -49,7 +49,14 @@ export type ModelExecutionConfig = {
     agentSettings?: AgentModelSettings;
 };
 
-export type ModelCall = ModelExecutionConfig & { groupId: string; scriptId: string; script: string };
+export type ModelCall = ModelExecutionConfig & {
+    groupId: string;
+    scriptId: string;
+    script: string;
+    /** 命中渠道插件时由宿主填充，供 ModelAdapter 路由到插件执行器。 */
+    providerId?: string;
+    channelId?: string;
+};
 
 export type AiTextMessage = {
     role: "system" | "user" | "assistant";

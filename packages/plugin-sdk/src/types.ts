@@ -1,5 +1,6 @@
 // 插件公共契约。画布、模型与插件公共类型引用 shared。
 import type { AnchorHTMLAttributes, ComponentType, ReactElement, ReactNode } from "react";
+import type { ModelChannel } from "@infinite-canvas/shared/channels";
 import type { ModelCapability, ModelOption } from "@infinite-canvas/shared/models";
 import type { PluginJsonValue, PluginStorage } from "@infinite-canvas/shared/plugins";
 import type { ModelCallStarted, ModelCallFinished } from "@infinite-canvas/shared/model-calls";
@@ -14,6 +15,7 @@ export type PluginAgentTool<I = unknown, O = unknown> = { description: string; c
 export type { CanvasChangeSource, CanvasSelection, CanvasViewport, CanvasClipboardFragment, CanvasSnapshot, CanvasSessionEvents, CanvasSession, CanvasSessionCapability, CanvasTransactionOptions } from "./canvas";
 export type { ReadonlySnapshot } from "./readonly-snapshot";
 export type { ModelCallKind, ModelCallStarted, ModelCallFinished, ModelCallUpstream, ModelCallUsage } from "@infinite-canvas/shared/model-calls";
+export type { ModelChannel } from "@infinite-canvas/shared/channels";
 export type { ModelCapability, ModelOption } from "@infinite-canvas/shared/models";
 export type { PluginJsonValue, PluginProjectDomainDeclaration, PluginStorage } from "@infinite-canvas/shared/plugins";
 export type { PluginProjectDomainRecord, PluginProjectResource } from "@infinite-canvas/shared/canvas/schema/canvas";
@@ -489,6 +491,69 @@ export type PluginSyncTransport = {
     fields: { key: string; title: string; secret?: boolean }[];
     test(context: SyncTransportProbe): Promise<void>;
     open(context: SyncTransportSession): SyncTransport | Promise<SyncTransport>;
+};
+
+export type ChannelProviderModel = {
+    /** 同一渠道内唯一的模型标识，不能包含 "::"。 */
+    id: string;
+    /** 面向用户的展示名称。 */
+    label: string;
+    /** 模型能力类型。 */
+    capability: ModelCapability;
+    /** 可选分类或用途说明，用于模型选择器副标题展示。 */
+    groupLabel?: string;
+};
+
+export type ChannelExecutionProgress = {
+    phase: "uploading" | "queued" | "running";
+    /** 0~100，未知时可省略。 */
+    percent?: number;
+    /** 人类可读状态文案。 */
+    label?: string;
+};
+
+export type ChannelProviderEditorProps = {
+    ctx: PluginContext;
+    channel: ReadonlySnapshot<ModelChannel>;
+    /** 更新渠道名称、服务地址或非敏感公开配置（providerConfig 严禁保存密钥或令牌）。 */
+    onChange: (patch: Partial<Pick<ModelChannel, "name" | "baseUrl" | "providerConfig">>) => void;
+    /** 关闭设置弹窗。 */
+    onCloseSettings: () => void;
+};
+
+export type ChannelProviderImageInput = {
+    channel: ReadonlySnapshot<ModelChannel>;
+    modelId: string;
+    prompt: string;
+    systemPrompt?: string;
+    /** 参考图列表（dataURL 或可读取 URL）。 */
+    images: string[];
+    options: { size?: string; ratio?: string; resolution?: string; quality?: string; count: number; background?: string };
+    signal?: AbortSignal;
+    onProgress?: (progress: ChannelExecutionProgress) => void;
+};
+
+export type PluginChannelProvider = {
+    /** 渠道类型名称，显示在新增渠道菜单与渠道标识处。 */
+    title: string;
+    /** 简短说明。 */
+    description?: string;
+    /** 可选图标。 */
+    icon?: ReactNode;
+    /** 新建该类型渠道时的初始非敏感字段。 */
+    createDefaultChannel?: () => Partial<Pick<ModelChannel, "name" | "baseUrl" | "providerConfig">>;
+    /** 鉴权模式：required 要求渠道密钥；optional 允许免鉴权；managed 由插件自行管理鉴权。 */
+    authMode: "required" | "optional" | "managed";
+    /** 同步返回当前渠道的可用模型列表，配合 subscribe 驱动刷新。 */
+    listModels: (channel: ReadonlySnapshot<ModelChannel>) => readonly ChannelProviderModel[];
+    /** 订阅插件内模型目录变更，触发宿主模型选择器与设置面板刷新。 */
+    subscribe?: (listener: () => void) => () => void;
+    /** 生成前校验：返回 null 表示就绪；返回文案则阻断并引导配置。 */
+    validateModel?: (channel: ReadonlySnapshot<ModelChannel>, modelId: string) => string | null;
+    /** 嵌在「设置 → 渠道」右侧面板的渠道配置界面。 */
+    Editor: ComponentType<ChannelProviderEditorProps>;
+    /** 原生图片生成执行器。 */
+    generateImages?: (input: ChannelProviderImageInput) => Promise<string[]>;
 };
 export type PluginProjectDataFile = { key: string; file: Blob };
 /** 可随业务 JSON 保存；只能在同一作品、作者与文件版本下读取。 */

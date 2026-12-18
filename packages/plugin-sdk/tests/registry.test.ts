@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { z } from "zod";
 import { memo } from "react";
 import { ExtensionRegistry, PluginScope, contribute, defineCapability, defineExtensionPoint, type ScopeBinding } from "../src/runtime/index";
-import { nodes, menus, pages, themes, layouts, agentTools, syncTransports } from "../src/builtin";
+import { nodes, menus, pages, themes, layouts, agentTools, syncTransports, channelProviders } from "../src/builtin";
 
 const binding = (): ScopeBinding => ({ kind: "view", workspaceId: "workspace", projectId: "project", viewId: "view", signal: new AbortController().signal });
 const point = defineExtensionPoint({ id: "provider:tools", schema: z.object({ title: z.string() }) });
@@ -118,4 +118,26 @@ test("内置扩展点按固定作用域校验贡献", () => {
     assert.equal(menus.schema.safeParse({ id: "x:m", locations: ["canvas.toolbar"], transform: () => [] }).success, true);
     assert.equal(agentTools.schema.safeParse({ description: "读取", readOnly: true, command: { id: "x:c", scope: "project", input: z.void(), output: z.void() } }).success, true);
     assert.equal(syncTransports.scope, "workspace");
+    assert.equal(channelProviders.id, "builtin:channel-providers");
+    assert.equal(channelProviders.scope, "workspace");
+    assert.equal(channelProviders.schema.safeParse({
+        title: "自定义渠道",
+        description: "通用第三方渠道",
+        authMode: "managed",
+        listModels: () => [],
+        Editor: Page,
+        generateImages: async () => [],
+    }).success, true);
+    assert.equal(channelProviders.schema.safeParse({
+        title: "",
+        authMode: "optional",
+        listModels: () => [],
+        Editor: Page,
+    }).success, false);
+    assert.equal(channelProviders.schema.safeParse({
+        title: "错误鉴权",
+        authMode: "invalid",
+        listModels: () => [],
+        Editor: Page,
+    }).success, false);
 });
