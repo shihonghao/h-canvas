@@ -1,6 +1,6 @@
 import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
-import type { CanvasSnapshot, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
-import { isCanvasTaskBinding, isWebVideoTaskOwner, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
+import type { CanvasSnapshot, ChannelExecutionProgress, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
+import { CanvasNodeType, isCanvasTaskBinding, isWebVideoTaskOwner, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
 
 export type CanvasGenerationRequest = {
@@ -79,6 +79,80 @@ export async function stopNodeGenerationRequests(runningId: string, requests: Ma
     if (confirmed.size || finished.size) update(confirmed, finished);
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
+}
+
+/** 已有图片内容的节点再次生图时在右侧新建输出节点保留原图；空白图片节点仍原地填充。 */
+export function shouldCreateImageOutputNode(
+    sourceNode: ReadonlyCanvasNode,
+    mode: string,
+    sourceResource: { kind: string; storageKey?: string; url?: string } | null | undefined,
+) {
+    if (mode !== "image") return false;
+    if (sourceNode.type !== CanvasNodeType.Image) return true;
+    return sourceResource?.kind === "image" && Boolean(sourceResource.storageKey || sourceResource.url);
+}
+
+const nodeProgressMap = new Map<string, ChannelExecutionProgress>();
+const nodeProgressListeners = new Set<() => void>();
+
+function progressKey(nodeId: string, slotId?: string) {
+    return slotId ? `${nodeId}:${slotId}` : nodeId;
+}
+
+function notifyNodeProgress() {
+    for (const listener of [...nodeProgressListeners]) listener();
+}
+
+/** 仅驻留内存的节点瞬时生成进度，不写入画布文档持久化数据。 */
+export function setNodeGenerationProgress(nodeId: string, progress: ChannelExecutionProgress, slotId?: string) {
+    nodeProgressMap.set(progressKey(nodeId, slotId), progress);
+    if (slotId) nodeProgressMap.set(nodeId, progress);
+    notifyNodeProgress();
+}
+
+export function clearNodeGenerationProgress(nodeId: string, slotId?: string) {
+    let changed = false;
+    if (slotId) {
+        changed = nodeProgressMap.delete(progressKey(nodeId, slotId)) || changed;
+        const prefix = `${nodeId}:`;
+        const remaining = [...nodeProgressMap.entries()].find(([key]) => key.startsWith(prefix));
+        if (remaining) {
+            nodeProgressMap.set(nodeId, remaining[1]);
+            changed = true;
+        } else {
+            changed = nodeProgressMap.delete(nodeId) || changed;
+        }
+    } else {
+        changed = nodeProgressMap.delete(nodeId) || changed;
+        const prefix = `${nodeId}:`;
+        for (const key of [...nodeProgressMap.keys()]) {
+            if (key.startsWith(prefix)) {
+                nodeProgressMap.delete(key);
+                changed = true;
+            }
+        }
+    }
+    if (changed) notifyNodeProgress();
+}
+
+export function getNodeGenerationProgress(nodeId: string, slotId?: string): ChannelExecutionProgress | undefined {
+    return (slotId ? nodeProgressMap.get(progressKey(nodeId, slotId)) : undefined) ?? nodeProgressMap.get(nodeId);
+}
+
+export function subscribeNodeGenerationProgress(listener: () => void) {
+    nodeProgressListeners.add(listener);
+    return () => { nodeProgressListeners.delete(listener); };
+}
+
+export function formatGenerationProgress(progress?: ChannelExecutionProgress): string {
+    if (!progress) return "生成中";
+    const fallback = progress.phase === "uploading" ? "上传参考图" : progress.phase === "queued" ? "排队中" : "执行中";
+    const text = progress.label?.trim() || fallback;
+    if (typeof progress.percent === "number" && Number.isFinite(progress.percent)) {
+        const clamped = Math.max(0, Math.min(100, Math.round(progress.percent)));
+        return `${text} · ${clamped}%`;
+    }
+    return text;
 }
 
 /** 手工改稿只结束本地观察；保留其他批次任务，不发出远端停止意图。 */
