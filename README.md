@@ -32,6 +32,14 @@
 
 完整功能说明见 [功能介绍](apps/docs/content/docs/overview/features.mdx)。
 
+## 配套插件与桥接（Infinite Canvas 集合）
+
+| 仓库 | 说明 |
+| --- | --- |
+| [shihonghao/infinite-canvas](https://github.com/shihonghao/infinite-canvas) | 画布本体 |
+| [shihonghao/infinite-canvas-comfyui-bridge](https://github.com/shihonghao/infinite-canvas-comfyui-bridge) | ComfyUI 渠道独立插件 |
+| [shihonghao/infinite-canvas-muse-bridge](https://github.com/shihonghao/infinite-canvas-muse-bridge) | 远端白名单代理与 Flow 伴侣 |
+
 ## 快速开始
 
 项目提供三种运行方式：
