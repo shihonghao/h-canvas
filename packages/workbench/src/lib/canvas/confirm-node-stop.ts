@@ -6,6 +6,19 @@ export function isNodeGenerationStopped(error: unknown) {
     return error instanceof PluginError && error.code === "PLUGIN_OPERATION_FAILED" && error.cause instanceof DOMException && error.cause.name === "AbortError" && error.cause.message === "task-stop";
 }
 
+const REPORTED_GENERATION_ERRORS = new WeakSet<PluginError>();
+
+/** 标记已由生成流程落盘并提示过具体报错的命令失败，保留拒绝契约同时避免外层覆写文案或弹双 Toast。 */
+export function createNodeGenerationReportedError(cause?: unknown) {
+    const error = new PluginError("PLUGIN_OPERATION_FAILED", cause === undefined ? undefined : { cause });
+    REPORTED_GENERATION_ERRORS.add(error);
+    return error;
+}
+
+export function isNodeGenerationErrorReported(error: unknown) {
+    return error instanceof PluginError && REPORTED_GENERATION_ERRORS.has(error);
+}
+
 export type NodeStopConfirmation = { accept: () => Promise<void>; cancel: () => void };
 
 export async function confirmNodeStop(present: (confirmation: NodeStopConfirmation) => () => void, signal: AbortSignal, requests: ReadonlyMap<string, CanvasGenerationRequest>, nodeId: string, stop: (controllers: ReadonlySet<AbortController>) => Promise<void>) {

@@ -138,6 +138,11 @@ const {
 const { ImageContent } = await import("../src/components/canvas/nodes/image");
 const { canvasThemes } = await import("../src/lib/canvas-theme");
 const { useNodeGeneration } = await import("../src/pages/canvas/hooks/use-node-generation");
+const { createNodePanelSelection, usePluginHost } = await import("../src/pages/canvas/hooks/use-plugin-host");
+const { buildNodeContext } = await import("../src/lib/canvas/plugin-node-context");
+const { TooltipProvider } = await import("@infinite-canvas/plugin-sdk/ui/tooltip");
+const { QueryClient, QueryClientProvider } = await import("@tanstack/react-query");
+const { toast } = await import("sonner");
 const { useCreateGeneration } = await import("../src/pages/create/use-create-generation");
 const { readGenerationRecords, readWorkbenchStatus } = await import("../src/services/generation-records");
 const { exportAppConfig, importAppConfig } = await import("../src/services/config-file");
@@ -1437,4 +1442,428 @@ test("P2 通用生命周期：onChannelsSync 在 provider 激活、更新与宿�
     // 3. 宿主删除全部该 provider 渠道时收到空数组
     await updateChannels([...stdChannels, otherOwned]);
     assert.deepEqual(snapshots.at(-1), []);
+});
+
+test("D1 真实面板卸载/切焦点回归：已有图图生图切焦点与关面板不自中止，停止/删节点/切项目及 writeBackToSelf 插件停用仍正常中止", async (t) => {
+    await memoryStorage.images.setItem("image:d1-orig", new Blob([Buffer.from(PNG_DATA_URL.split(",")[1], "base64")], { type: "image/png" }));
+
+    let activeHandler: (input: Parameters<NonNullable<PluginChannelProvider["generateImages"]>>[0]) => Promise<string[]> = async () => [PNG_DATA_URL];
+    let lastSignal: AbortSignal | undefined;
+    let lastPrompt = "";
+    let lastRefCount = 0;
+
+    const providerPlugin = registerMockProvider("d1-engine", "d1-engine:provider", {
+        title: "D1 面板测试引擎",
+        authMode: "managed",
+        listModels: () => [{ id: "wf-i2i", label: "图生图流", capability: "image", groupLabel: "图生图" }],
+        Editor: () => null,
+        generateImages: async (input) => {
+            lastSignal = input.signal;
+            lastPrompt = input.prompt;
+            lastRefCount = input.images.length;
+            return activeHandler(input);
+        },
+    });
+    t.after(() => providerPlugin.cleanup());
+    await providerPlugin.activate();
+
+    // 注册自定义 writeBackToSelf 插件节点用于验证插件停用保护
+    const customNodeKey = `__mockWriteBackNode_${Math.random().toString(36).slice(2)}`;
+    (globalThis as Record<string, unknown>)[customNodeKey] = {
+        point: points.nodes,
+        id: "d1-pano:view",
+        value: {
+            type: "d1-pano:view",
+            title: "全景测试节点",
+            defaultSize: { width: 320, height: 180 },
+            useBuiltinPanel: { mode: "image", writeBackToSelf: true, promptPrefix: "360 panorama: " },
+            Content: () => null,
+        },
+    };
+    const customNodePkg: PluginPackage = {
+        name: "canvas-plugin-d1-pano",
+        version: "1.0.0",
+        infiniteCanvas: { id: "d1-pano", name: "全景测试插件", client: "dist/client.js" },
+    };
+    await activateSource(customNodePkg, `export default { contributions: [globalThis[${JSON.stringify(customNodeKey)}]] };`);
+    t.after(async () => {
+        await deactivatePlugin("d1-pano");
+        delete (globalThis as Record<string, unknown>)[customNodeKey];
+    });
+
+    const provCh = createModelChannel({ id: "ch-d1", name: "D1 算力", baseUrl: "http://127.0.0.1:8188", providerId: "d1-engine:provider", groups: [] });
+    const provModel = encodeProviderModel(provCh.id, "wf-i2i");
+    useConfigStore.setState({
+        config: { ...makeConfig([provCh]), imageModel: provModel, model: provModel, canvasImageCount: "1", count: "1" },
+    });
+
+    const srcNode: CanvasNodeData = {
+        id: "d1-src-img",
+        type: CanvasNodeType.Image,
+        title: "已有原图",
+        position: { x: 100, y: 100 },
+        width: 320,
+        height: 320,
+        metadata: { storageKey: "image:d1-orig", status: "success", model: provModel, composerContent: "改成油画风格" },
+    };
+    const blankNode: CanvasNodeData = {
+        id: "d1-blank-img",
+        type: CanvasNodeType.Image,
+        title: "空白节点",
+        position: { x: 100, y: 500 },
+        width: 320,
+        height: 320,
+        metadata: { model: provModel, composerContent: "夕阳海面" },
+    };
+    const panoNode: CanvasNodeData = {
+        id: "d1-pano-node",
+        type: "d1-pano:view",
+        title: "全景节点",
+        position: { x: 100, y: 900 },
+        width: 320,
+        height: 180,
+        metadata: { model: provModel, composerContent: "雪山木屋" },
+    };
+
+    const { session } = createCanvasSessionFixture("proj-d1-panel", [srcNode, blankNode, panoNode]);
+    let currentPanel: ReturnType<ReturnType<typeof createNodePanelSelection>["capture"]> = null;
+    let triggerDialogNodeId!: React.Dispatch<React.SetStateAction<string | null>>;
+    let latestHost!: ReturnType<typeof usePluginHost>;
+    const noopSetter = () => {};
+    const noopImageSettings = () => {};
+
+    function PanelHarness({ activeSession, queryClient }: { activeSession: typeof session; queryClient: InstanceType<typeof QueryClient> }) {
+        const [dialogPanel, setDialogPanel] = React.useState<typeof currentPanel>(null);
+        const [, setRev] = React.useState(0);
+        React.useEffect(() => activeSession.subscribe(() => setRev((v) => v + 1)), [activeSession]);
+        const selection = React.useMemo(() => createNodePanelSelection(activeSession, (next) => {
+            currentPanel = next;
+            setDialogPanel(next);
+        }), [activeSession]);
+        triggerDialogNodeId = selection.setNodeId;
+        const generation = useNodeGeneration(activeSession, {
+            setDialogNodeId: selection.setNodeId,
+            capturePanel: selection.capture,
+            setReferencePickerNodeId: noopSetter,
+            setExpandedBatchNodeIds: noopSetter,
+        });
+        const host = usePluginHost({
+            session: activeSession,
+            theme: canvasThemes.light,
+            dialogPanel,
+            setDialogNodeId: selection.setNodeId,
+            isGenerating: (nodeId) => generation.runningNodeId === nodeId,
+            expandedNodeIds: new Set(),
+            setExpandedNodeIds: noopSetter,
+            onImageSettingsOpenChange: noopImageSettings,
+        });
+        latestHost = host;
+        const openNode = dialogPanel ? activeSession.getSnapshot().nodes.find((n) => n.id === dialogPanel.nodeId) : null;
+        return React.createElement(QueryClientProvider, { client: queryClient }, React.createElement(TooltipProvider, null, openNode ? host.renderPluginPanel(openNode) : null));
+    }
+
+    const d1QueryClient = new QueryClient({ defaultOptions: { queries: { gcTime: 0, retry: false } } });
+    t.after(() => d1QueryClient.clear());
+    const mounted = await mountClient(React.createElement(PanelHarness, { activeSession: session, queryClient: d1QueryClient }));
+    t.after(async () => { await mounted.unmount(); setPluginCanvas(null); });
+
+    const findButtonByAria = (label: string) =>
+        mounted.container.querySelectorAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === label)[0];
+
+    const waitForNodeStatus = async (nodeId: string, predicate: (node: CanvasNodeData | undefined) => boolean) => {
+        if (predicate(session.getSnapshot().nodes.find((n) => n.id === nodeId))) return;
+        const done = deferred<void>();
+        const unsub = session.subscribe(() => {
+            if (predicate(session.getSnapshot().nodes.find((n) => n.id === nodeId))) done.resolve();
+        });
+        try { await done.promise; } finally { unsub(); }
+    };
+
+    // --- 1. 已有图节点在真实 CanvasNodePromptPanel 点击「生成」-> setDialogNodeId(rootId) 卸载源面板并中止源面板作用域，但图生图请求不被中止且成功写入新输出节点 ---
+    await act(async () => { triggerDialogNodeId("d1-src-img"); });
+    const srcPanelSignal = currentPanel!.signal;
+    assert.equal(srcPanelSignal.aborted, false);
+    const i2iStarted = deferred<void>();
+    const i2iGate = deferred<string[]>();
+    activeHandler = async (input) => {
+        i2iStarted.resolve();
+        return new Promise<string[]>((resolve, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+            void i2iGate.promise.then(resolve, reject);
+        });
+    };
+    const genBtn1 = findButtonByAria("生成");
+    assert.ok(genBtn1, "CanvasNodePromptPanel must render 生成 button");
+    await act(async () => { genBtn1.click(); });
+    await i2iStarted.promise;
+    // 源面板作用域已因 setDialogNodeId(rootId) 卸载并中止
+    assert.equal(srcPanelSignal.aborted, true, "source node-panel scope must abort when focus switches to output node");
+    const out1Id = currentPanel!.nodeId;
+    assert.notEqual(out1Id, "d1-src-img");
+    assert.equal(lastSignal?.aborted, false, "i2i generation must NOT be self-aborted by source panel unmount");
+    assert.equal(lastRefCount, 1, "requestEdit must receive source reference image");
+    i2iGate.resolve([PNG_DATA_URL]);
+    await waitForNodeStatus(out1Id, (n) => n?.metadata?.status === "success");
+    const snapI2i = session.getSnapshot();
+    const out1 = snapI2i.nodes.find((n) => n.id === out1Id)!;
+    assert.equal(out1.metadata?.status, "success");
+    assert.ok(out1.metadata?.storageKey);
+    assert.equal(snapI2i.nodes.find((n) => n.id === "d1-src-img")?.metadata?.storageKey, "image:d1-orig");
+    assert.equal(snapI2i.connections.some((c) => c.fromNodeId === "d1-src-img" && c.toNodeId === out1Id), true);
+
+    // --- 2. 同节点生成中用户关闭面板 -> 请求不被中止且正常完成 ---
+    await act(async () => { triggerDialogNodeId("d1-blank-img"); });
+    const blankPanelSignal = currentPanel!.signal;
+    const blankStarted = deferred<void>();
+    const blankGate = deferred<string[]>();
+    activeHandler = async (input) => {
+        blankStarted.resolve();
+        return new Promise<string[]>((resolve, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+            void blankGate.promise.then(resolve, reject);
+        });
+    };
+    const genBtn2 = findButtonByAria("生成");
+    assert.ok(genBtn2);
+    await act(async () => { genBtn2.click(); });
+    await blankStarted.promise;
+    await act(async () => { triggerDialogNodeId(null); });
+    assert.equal(blankPanelSignal.aborted, true, "closing panel must abort view scope");
+    assert.equal(lastSignal?.aborted, false, "closing panel must NOT abort in-flight generation");
+    blankGate.resolve([PNG_DATA_URL]);
+    await waitForNodeStatus("d1-blank-img", (n) => n?.metadata?.status === "success");
+    assert.ok(session.getSnapshot().nodes.find((n) => n.id === "d1-blank-img")?.metadata?.storageKey);
+
+    // --- 3a. 边界保护：对新输出节点 rootId 执行 nodeStop 仍正常中止 ---
+    await act(async () => { triggerDialogNodeId("d1-src-img"); });
+    const stopStarted = deferred<void>();
+    let stopAbortObserved = false;
+    activeHandler = async (input) => {
+        stopStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => { stopAbortObserved = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+        });
+    };
+    await act(async () => { findButtonByAria("生成")!.click(); });
+    await stopStarted.promise;
+    const stopOutId = currentPanel!.nodeId;
+    await act(async () => {
+        await executeCommand(points.nodeStop, { nodeId: stopOutId }, { scope: { kind: "project", workspaceId: "workbench", projectId: session.projectId, signal: session.signal }, session });
+    });
+    assert.equal(stopAbortObserved, true);
+    assert.notEqual(session.getSnapshot().nodes.find((n) => n.id === stopOutId)?.metadata?.status, "loading");
+
+    // --- 3b. 边界保护：删除输出目标节点仍正常中止且不复活 ---
+    await act(async () => { triggerDialogNodeId("d1-src-img"); });
+    const delStarted = deferred<void>();
+    let delAbortObserved = false;
+    activeHandler = async (input) => {
+        delStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => { delAbortObserved = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+        });
+    };
+    await act(async () => { findButtonByAria("生成")!.click(); });
+    await delStarted.promise;
+    const delOutId = currentPanel!.nodeId;
+    session.transact([{ type: "delete_node", ids: [delOutId] }], { source: { kind: "ui" } });
+    assert.equal(delAbortObserved, true);
+    assert.equal(session.getSnapshot().nodes.some((n) => n.id === delOutId), false);
+
+    // --- 4. 边界保护：useBuiltinPanel.writeBackToSelf 自定义插件节点执行中停用所属插件仍立即中止 ---
+    await act(async () => { triggerDialogNodeId("d1-pano-node"); });
+    const panoStarted = deferred<void>();
+    let panoAbortObserved = false;
+    activeHandler = async (input) => {
+        panoStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => { panoAbortObserved = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+        });
+    };
+    await act(async () => { findButtonByAria("生成")!.click(); });
+    await panoStarted.promise;
+    assert.match(lastPrompt, /^360 panorama: /);
+    assert.equal(lastSignal?.aborted, false);
+    await deactivatePlugin("d1-pano");
+    assert.equal(panoAbortObserved, true, "deactivating writeBackToSelf node plugin must immediately abort generation");
+    await waitForNodeStatus("d1-pano-node", (n) => n?.metadata?.status === "error");
+    assert.match(session.getSnapshot().nodes.find((n) => n.id === "d1-pano-node")?.metadata?.errorDetails ?? "", /所属插件已停用/);
+
+    // --- 3c. 边界保护：切换项目关闭旧会话仍正常中止 ---
+    await act(async () => { triggerDialogNodeId("d1-src-img"); });
+    const switchStarted = deferred<void>();
+    let switchAbortObserved = false;
+    activeHandler = async (input) => {
+        switchStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => { switchAbortObserved = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+        });
+    };
+    await act(async () => { findButtonByAria("生成")!.click(); });
+    await switchStarted.promise;
+    const { session: otherSession } = createCanvasSessionFixture("proj-d1-other", []);
+    await act(async () => {
+        await mounted.rerender(React.createElement(PanelHarness, { activeSession: otherSession, queryClient: d1QueryClient }));
+        await session.close();
+    });
+    assert.equal(switchAbortObserved, true, "switching project / closing session must abort in-flight generation");
+    await otherSession.close();
+    void latestHost;
+});
+
+test("D2 报错保留与单 Toast 回归：生图与单图重试失败均保留具体 ModelExecutionError 与 prompt_id，绝不覆写且仅弹 1 次 Toast", async (t) => {
+    await memoryStorage.images.setItem("image:d2-orig", new Blob([Buffer.from(PNG_DATA_URL.split(",")[1], "base64")], { type: "image/png" }));
+
+    let nextErrorMessage = "本地等待超时，远端可能仍运行，请查服务端，勿重复提交 · ID mock-prompt-1";
+    const providerPlugin = registerMockProvider("d2-engine", "d2-engine:provider", {
+        title: "D2 异常测试引擎",
+        authMode: "managed",
+        listModels: () => [{ id: "wf-err", label: "异常测试流", capability: "image", groupLabel: "文生图" }],
+        Editor: () => null,
+        generateImages: async () => {
+            throw new ModelExecutionError("MODEL_FAILED", nextErrorMessage);
+        },
+    });
+    t.after(() => providerPlugin.cleanup());
+    await providerPlugin.activate();
+
+    const provCh = createModelChannel({ id: "ch-d2", name: "D2 算力", baseUrl: "http://127.0.0.1:8188", providerId: "d2-engine:provider", groups: [] });
+    const provModel = encodeProviderModel(provCh.id, "wf-err");
+    useConfigStore.setState({
+        config: { ...makeConfig([provCh]), imageModel: provModel, model: provModel, canvasImageCount: "1", count: "1" },
+    });
+
+    const blankNode: CanvasNodeData = {
+        id: "d2-blank",
+        type: CanvasNodeType.Image,
+        title: "D2 空白节点",
+        position: { x: 100, y: 100 },
+        width: 320,
+        height: 320,
+        metadata: { model: provModel, composerContent: "测试超时报错" },
+    };
+    const srcNode: CanvasNodeData = {
+        id: "d2-src",
+        type: CanvasNodeType.Image,
+        title: "D2 原图节点",
+        position: { x: 100, y: 500 },
+        width: 320,
+        height: 320,
+        metadata: { storageKey: "image:d2-orig", status: "success", model: provModel, composerContent: "测试缺节点报错" },
+    };
+
+    const { session } = createCanvasSessionFixture("proj-d2-errors", [blankNode, srcNode]);
+    let currentPanel: ReturnType<ReturnType<typeof createNodePanelSelection>["capture"]> = null;
+    let triggerDialogNodeId!: React.Dispatch<React.SetStateAction<string | null>>;
+    let latestPluginHost!: ReturnType<typeof usePluginHost>["pluginHost"];
+    const noopSetter = () => {};
+    const noopImageSettings = () => {};
+
+    const d2QueryClient = new QueryClient({ defaultOptions: { queries: { gcTime: 0, retry: false } } });
+    t.after(() => d2QueryClient.clear());
+    function ErrorHarness() {
+        const [dialogPanel, setDialogPanel] = React.useState<typeof currentPanel>(null);
+        const [, setRev] = React.useState(0);
+        React.useEffect(() => session.subscribe(() => setRev((v) => v + 1)), []);
+        const selection = React.useMemo(() => createNodePanelSelection(session, (next) => {
+            currentPanel = next;
+            setDialogPanel(next);
+        }), []);
+        triggerDialogNodeId = selection.setNodeId;
+        const generation = useNodeGeneration(session, {
+            setDialogNodeId: selection.setNodeId,
+            capturePanel: selection.capture,
+            setReferencePickerNodeId: noopSetter,
+            setExpandedBatchNodeIds: noopSetter,
+        });
+        const host = usePluginHost({
+            session,
+            theme: canvasThemes.light,
+            dialogPanel,
+            setDialogNodeId: selection.setNodeId,
+            isGenerating: (nodeId) => generation.runningNodeId === nodeId,
+            expandedNodeIds: new Set(),
+            setExpandedNodeIds: noopSetter,
+            onImageSettingsOpenChange: noopImageSettings,
+        });
+        latestPluginHost = host.pluginHost;
+        const openNode = dialogPanel ? session.getSnapshot().nodes.find((n) => n.id === dialogPanel.nodeId) : null;
+        return React.createElement(QueryClientProvider, { client: d2QueryClient }, React.createElement(TooltipProvider, null, openNode ? host.renderPluginPanel(openNode) : null));
+    }
+
+    const mounted = await mountClient(React.createElement(ErrorHarness));
+    t.after(async () => { await mounted.unmount(); setPluginCanvas(null); });
+
+    const toastCalls: string[] = [];
+    t.mock.method(toast, "error", (message: unknown) => {
+        toastCalls.push(String(message));
+        return "mock-toast-id";
+    });
+
+    const waitForNodeError = async (nodeId: string) => {
+        if (session.getSnapshot().nodes.find((n) => n.id === nodeId)?.metadata?.status === "error") return;
+        const done = deferred<void>();
+        const unsub = session.subscribe(() => {
+            if (session.getSnapshot().nodes.find((n) => n.id === nodeId)?.metadata?.status === "error") done.resolve();
+        });
+        try { await done.promise; } finally { unsub(); }
+    };
+
+    const flushMicrotasks = async () => {
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+    };
+
+    // --- 1. 空白图片节点经真实 CanvasNodePromptPanel 生图超时失败 -> 保留精确文案与 prompt_id，且仅 1 次 Toast ---
+    await act(async () => { triggerDialogNodeId("d2-blank"); });
+    const genBtn = mounted.container.querySelectorAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "生成")[0];
+    assert.ok(genBtn);
+    await act(async () => { genBtn.click(); });
+    await waitForNodeError("d2-blank");
+    await flushMicrotasks();
+
+    const blankFailed = session.getSnapshot().nodes.find((n) => n.id === "d2-blank")!;
+    assert.equal(blankFailed.metadata?.errorDetails, "本地等待超时，远端可能仍运行，请查服务端，勿重复提交 · ID mock-prompt-1");
+    assert.equal(blankFailed.metadata?.images?.[0]?.errorDetails, "本地等待超时，远端可能仍运行，请查服务端，勿重复提交 · ID mock-prompt-1");
+    assert.deepEqual(toastCalls, ["本地等待超时，远端可能仍运行，请查服务端，勿重复提交 · ID mock-prompt-1"]);
+
+    // --- 2. 已有图片节点图生图失败（缺失节点） -> 新建输出节点保留精确报错，且仅 1 次 Toast ---
+    toastCalls.length = 0;
+    nextErrorMessage = "缺少工作流依赖：节点 MissingCustomNodeXYZ，请检查服务环境";
+    await act(async () => { triggerDialogNodeId("d2-src"); });
+    const genBtnI2i = mounted.container.querySelectorAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "生成")[0];
+    assert.ok(genBtnI2i);
+    await act(async () => { genBtnI2i.click(); });
+    const i2iOutId = currentPanel!.nodeId;
+    assert.notEqual(i2iOutId, "d2-src");
+    await waitForNodeError(i2iOutId);
+    await flushMicrotasks();
+
+    const i2iFailed = session.getSnapshot().nodes.find((n) => n.id === i2iOutId)!;
+    assert.equal(i2iFailed.metadata?.errorDetails, "缺少工作流依赖：节点 MissingCustomNodeXYZ，请检查服务环境");
+    assert.deepEqual(toastCalls, ["缺少工作流依赖：节点 MissingCustomNodeXYZ，请检查服务环境"]);
+
+    // --- 3. 单图失败后在真实 ImageContent 点击「重试」再次失败 -> 保留具体 ModelExecutionError 与 prompt_id，且仅 1 次 Toast ---
+    toastCalls.length = 0;
+    nextErrorMessage = "执行失败，请检查节点 7 · ID mock-prompt-retry-7";
+    const retryNodeCtx = buildNodeContext(latestPluginHost, blankFailed, canvasThemes.light, 1);
+    const mountedImage = await mountClient(React.createElement(ImageContent, { ctx: retryNodeCtx }));
+    t.after(() => mountedImage.unmount());
+    const retryBtn = mountedImage.container.querySelectorAll((el) => el.tagName === "BUTTON" && el.textContent.includes("重试"))[0];
+    assert.ok(retryBtn, "ImageContent error card must render 重试 button");
+    await act(async () => { retryBtn.click(); });
+    // 等重试完成回落到 error 且更新为新文案
+    const retryDone = deferred<void>();
+    const checkRetry = () => {
+        const cur = session.getSnapshot().nodes.find((n) => n.id === "d2-blank");
+        if (cur?.metadata?.status === "error" && cur.metadata.errorDetails === nextErrorMessage) retryDone.resolve();
+    };
+    const unsubRetry = session.subscribe(checkRetry);
+    checkRetry();
+    try { await retryDone.promise; } finally { unsubRetry(); }
+    await flushMicrotasks();
+
+    const retriedFailed = session.getSnapshot().nodes.find((n) => n.id === "d2-blank")!;
+    assert.equal(retriedFailed.metadata?.errorDetails, "执行失败，请检查节点 7 · ID mock-prompt-retry-7");
+    assert.equal(retriedFailed.metadata?.images?.[0]?.errorDetails, "执行失败，请检查节点 7 · ID mock-prompt-retry-7");
+    assert.deepEqual(toastCalls, ["执行失败，请检查节点 7 · ID mock-prompt-retry-7"]);
 });

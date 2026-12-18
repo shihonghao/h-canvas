@@ -16,6 +16,7 @@ import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { useCanvasStore } from "@workbench/stores/canvas/use-canvas-store";
 import { loadImagePreview, previewUrlFor, subscribeImagePreviews, getImagePreviewRevision } from "@workbench/services/image-storage";
 import { formatGenerationProgress, getNodeGenerationProgress, subscribeNodeGenerationProgress } from "@workbench/lib/canvas/node-generation-state";
+import { isNodeGenerationErrorReported, isNodeGenerationStopped } from "@workbench/lib/canvas/confirm-node-stop";
 import { CanvasNodeBatchFrame } from "../canvas-node-batch-frame";
 import { buildImageSlotCopy, buildImageSlotRemoval, buildImageSlotSelection } from "./image-transactions";
 
@@ -32,7 +33,7 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
     useEffect(() => { if (hasImage) void loadImagePreview(resource.storageKey); }, [hasImage, resource?.storageKey]);
     const run = async (action: () => Promise<unknown>) => {
         try { await action(); } catch (error) {
-            if (!ctx.scope.signal.aborted && !(error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code))) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
+            if (!ctx.scope.signal.aborted && !isNodeGenerationErrorReported(error) && !isNodeGenerationStopped(error) && !(error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code))) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
         }
     };
     const currentNode = () => {

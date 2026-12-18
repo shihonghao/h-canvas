@@ -22,10 +22,12 @@ import { type CanvasGenerationMode, type CanvasNodeData } from "@infinite-canvas
 import type { CanvasNodeContext, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
 import { canvasApply, nodeGenerate, nodeStop } from "@infinite-canvas/plugin-sdk/builtin";
 import { hostActions } from "@workbench/lib/canvas/host-actions";
+import { executeCommand } from "@workbench/lib/plugins/commands";
+import { pluginProjectBinding } from "@workbench/lib/plugins/runtime";
 import { getPluginErrorMessage } from "@infinite-canvas/shared/plugins";
 import { buildNodeMentionReferences } from "@workbench/lib/canvas/canvas-resource-references";
 import { applyNodeConfigPatch } from "@workbench/lib/canvas/canvas-node-factory";
-import { isNodeGenerationStopped } from "@workbench/lib/canvas/confirm-node-stop";
+import { isNodeGenerationErrorReported, isNodeGenerationStopped } from "@workbench/lib/canvas/confirm-node-stop";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
 
 export type CanvasNodeGenerationMode = CanvasGenerationMode;
@@ -81,8 +83,10 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
     const submit = () => {
         const text = prompt;
         if ((!text && !canUseReferences) || isRunning) return;
-        void ctx.commands.execute(nodeGenerate, { nodeId: node.id, mode, prompt: text }, { scope: ctx.scope }).catch((error) => {
-            if (!isNodeGenerationStopped(error)) report(error);
+        const projectScope = pluginProjectBinding;
+        if (ctx.scope.signal.aborted || !projectScope || projectScope.projectId !== ctx.scope.projectId || projectScope.signal.aborted) return;
+        void executeCommand(nodeGenerate, { nodeId: node.id, mode, prompt: text }, { scope: projectScope }).catch((error) => {
+            if (!isNodeGenerationStopped(error) && !isNodeGenerationErrorReported(error)) report(error);
         });
     };
 

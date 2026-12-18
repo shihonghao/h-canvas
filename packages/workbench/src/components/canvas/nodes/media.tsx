@@ -5,6 +5,7 @@ import type { CanvasNodeContentProps } from "@infinite-canvas/plugin-sdk";
 import { nodeRetry } from "@infinite-canvas/plugin-sdk/builtin";
 import { CanvasNodeType } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { getPluginErrorMessage } from "@infinite-canvas/shared/plugins";
+import { isNodeGenerationErrorReported, isNodeGenerationStopped } from "@workbench/lib/canvas/confirm-node-stop";
 import { MediaPlayer } from "@workbench/components/media-player";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
 
@@ -26,7 +27,7 @@ export function MediaContent({ ctx }: CanvasNodeContentProps) {
                 onClick={(event) => {
                     event.stopPropagation();
                     void ctx.commands.execute(nodeRetry, { nodeId: node.id }, { scope: ctx.scope }).catch((error) => {
-                        if (!ctx.scope.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
+                        if (!ctx.scope.signal.aborted && !isNodeGenerationErrorReported(error) && !isNodeGenerationStopped(error)) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
                     });
                 }}
                 onMouseDown={(event) => event.stopPropagation()}

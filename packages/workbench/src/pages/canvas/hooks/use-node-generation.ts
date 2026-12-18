@@ -16,7 +16,7 @@ import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { prepareImage } from "@workbench/lib/canvas/canvas-session-media";
 import { builtinPlugin } from "@workbench/lib/plugins/registry";
 import { emitPluginEvent } from "@workbench/lib/plugins/runtime";
-import { getNodeDefinition, getNodeSpec, readNodeResource } from "@workbench/lib/canvas/node-registry";
+import { getNodeDefinition, getNodeDefinitionSignal, getNodeSpec, readNodeResource } from "@workbench/lib/canvas/node-registry";
 import { registerCanvasNodeAsset } from "@workbench/lib/canvas/register-canvas-asset";
 import { useCanvasTasks } from "../use-canvas-tasks";
 import { models } from "@workbench/services/api/models/runtime";
@@ -35,7 +35,7 @@ import { buildNodeGenerationContext, buildNodeResponseMessages } from "@workbenc
 import type { CanvasNodeGenerationMode } from "@workbench/components/canvas/canvas-node-prompt-panel";
 import type { ReferenceVideo, ReferenceAudio } from "@workbench/types/media";
 import { clearNodeGenerationProgress, createImageGenerationRequestOptions, resolveNodeRetryTarget, setTextNodeContent, settleInterruptedNode, shouldCreateImageOutputNode, startNodeGenerationRequest, stopNodeGenerationRequests, type CanvasGenerationRequest } from "@workbench/lib/canvas/node-generation-state";
-import { confirmNodeStop, type NodeStopConfirmation } from "@workbench/lib/canvas/confirm-node-stop";
+import { confirmNodeStop, createNodeGenerationReportedError, isNodeGenerationErrorReported, type NodeStopConfirmation } from "@workbench/lib/canvas/confirm-node-stop";
 import { readWebVideoTaskResult, sameWebVideoTask, saveWebVideoTask } from "./web-video-task";
 import { createImageEditCommands, type ApplyCanvasImageResult } from "./image-edit-generation";
 import type { OpenNodePanel } from "./use-plugin-host";
@@ -460,8 +460,9 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 const scale = inferMediaScale(generationConfig.size);
                 const imageConfig = fixedRatio ? { ...generationConfig, size: computeMediaSize(scale === "auto" ? "2k" : scale, fixedRatio) } : generationConfig;
                 const context = buildNodeGenerationContext(nodeId, nodesRef.current, connectionsRef.current, fullPrompt, commandContext.scope);
+                const nodeDefSignal = getNodeDefinitionSignal(sourceNode.type);
                 setRunningNodeId(nodeId);
-                const controller = startGenerationRequest(nodeId, nodeId, nodeId, new AbortController(), AbortSignal.any([commandContext.signal, context.signal]));
+                const controller = startGenerationRequest(nodeId, nodeId, nodeId, new AbortController(), AbortSignal.any([commandContext.signal, context.signal, ...(nodeDefSignal ? [nodeDefSignal] : [])]));
                 generationRequestsRef.current.get(nodeId)!.mediaTarget = { type: sourceNode.type, revision: session.getSnapshot().revision };
                 let accepted = false;
                 let interruptedReason: string | undefined;
@@ -487,12 +488,14 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     if (!applied) throw new PluginError("PLUGIN_INACTIVE");
                     if (panel && getNodeDefinition(sourceNode.type) === definition) panel.close();
                 } catch (error) {
-                    if (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
+                    if (nodeDefSignal?.aborted || (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE")) {
                         interruptedReason = "所属插件已停用，生成已中断";
                     }
                     if (!accepted && !controller.signal.aborted && !isGenerationCanceled(error) && getNodeDefinition(sourceNode.type) === definition) {
                         const errorDetails = generationErrorMessage(error);
                         setGenerationNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node)));
+                        toast.error(errorDetails, workbenchMessageOptions.error);
+                        throw createNodeGenerationReportedError(error);
                     }
                     throw error;
                 } finally {
@@ -533,6 +536,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 controller.signal.throwIfAborted();
             };
             let resultAccepted = false;
+            let errorReported = false;
             let interruptedReason: string | undefined;
             try {
                 if (!effectivePrompt && (mode === "audio" || mode === "text" && !generationContext.referenceImages.length)) throw new PluginError("PLUGIN_OPERATION_FAILED");
@@ -636,7 +640,10 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     );
                     if (failedReceipt) throw failedReceipt.reason;
                     if (hasFailure) toast.error(resultAccepted ? "部分图片生成失败" : firstError || "生成失败", workbenchMessageOptions.error);
-                    if (!resultAccepted) throw new PluginError("PLUGIN_OPERATION_FAILED");
+                    if (!resultAccepted) {
+                        errorReported = true;
+                        throw createNodeGenerationReportedError();
+                    }
                     return;
                 }
 
@@ -734,14 +741,17 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                     texts: models.tasks ? node.metadata?.texts : completedTexts,
                                     primaryTextId: primaryText?.id,
                                     status: primaryText ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR,
-                                    errorDetails: primaryText ? undefined : "生成失败",
+                                    errorDetails: primaryText ? undefined : failedTexts[0]?.errorDetails || "生成失败",
                                 },
                             };
                         }
                         return node;
                     }),
                 );
-                if (!firstText) throw new PluginError("PLUGIN_OPERATION_FAILED");
+                if (!firstText) {
+                    errorReported = true;
+                    throw createNodeGenerationReportedError();
+                }
             } catch (error) {
                 if (webVideoSubmissionId) {
                     releaseWebSubmission(rootId, webVideoSubmissionId);
@@ -750,10 +760,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 if (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
                     interruptedReason = interruptedReason ?? "所属插件已停用，生成已中断";
                 }
-                if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
+                if (errorReported || isNodeGenerationErrorReported(error) || resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
                 const errorDetails = generationErrorMessage(error);
                 setGenerationNodes((prev) => prev.map((node) => node.id === rootId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node));
-                throw error;
+                toast.error(errorDetails, workbenchMessageOptions.error);
+                throw createNodeGenerationReportedError(error);
             } finally {
                 settleInterruptedRequest(rootId, controller, interruptedReason);
                 if (rootId !== nodeId) finishGenerationRequest(rootId, controller);
@@ -807,7 +818,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             const prompt = savedImageMetadata?.prompt || context?.prompt || "";
             if (!prompt) {
                 toast.warning("找不到提示词，无法重试", workbenchMessageOptions.warning);
-                throw new PluginError("PLUGIN_OPERATION_FAILED");
+                throw createNodeGenerationReportedError();
             }
             const generationType = savedImageMetadata?.generationType;
             const useReferenceImages = generationType ? generationType === "edit" : Boolean(context?.referenceImages.length);
@@ -821,6 +832,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             }
 
             let resultAccepted = false;
+            let errorReported = false;
             let interruptedReason: string | undefined;
             let cleanupProgress: (() => void) | undefined;
             try {
@@ -926,7 +938,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 if (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
                     interruptedReason = "所属插件已停用，生成已中断";
                 }
-                if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
+                if (isNodeGenerationErrorReported(error) || resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
                 const errorDetails = generationErrorMessage(error);
                 setGenerationNodes((prev) =>
                     prev.map((item) =>
@@ -943,7 +955,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                             : item,
                     ),
                 );
-                throw error;
+                toast.error(errorDetails, workbenchMessageOptions.error);
+                throw createNodeGenerationReportedError(error);
             } finally {
                 cleanupProgress?.();
                 settleInterruptedRequest(node.id, controller, interruptedReason, effectiveSlotId);

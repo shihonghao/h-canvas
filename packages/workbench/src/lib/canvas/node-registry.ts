@@ -58,6 +58,10 @@ export function getNodeDefinition(type: string) {
     return entry && definitionFor(entry);
 }
 
+export function getNodeDefinitionSignal(type: string) {
+    return pluginRegistry.getSnapshot(nodes).find((item) => item.value.type === type)?.signal;
+}
+
 export function readNodeResource(node: ReadonlyCanvasNode, mode: "render" | "execute" | "export" = "render", binding: ScopeBinding | null | undefined = pluginProjectBinding, slotId?: string) {
     if (!binding) {
         if (mode !== "render") throw new PluginError("PLUGIN_PROJECT_CHANGED");

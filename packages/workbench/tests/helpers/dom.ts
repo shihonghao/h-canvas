@@ -140,17 +140,34 @@ class MiniElement extends MiniNode {
     override removeEventListener(type: string, listener: (event: unknown) => void) {
         this.listeners.get(type)?.delete(listener);
     }
-    override dispatchEvent(event: { type: string; target?: unknown; currentTarget?: unknown; stopPropagation?: () => void; preventDefault?: () => void }) {
+    override dispatchEvent(event: { type: string; bubbles?: boolean; target?: unknown; currentTarget?: unknown; stopPropagation?: () => void; preventDefault?: () => void; _stopped?: boolean }) {
         event.target ??= this;
-        event.currentTarget = this;
-        event.stopPropagation ??= () => {};
+        event.stopPropagation = () => { event._stopped = true; };
         event.preventDefault ??= () => {};
-        for (const fn of [...(this.listeners.get(event.type) ?? [])]) fn(event);
+        let cur: MiniNode | null = this;
+        while (cur && !event._stopped) {
+            if (cur instanceof MiniElement) {
+                event.currentTarget = cur;
+                for (const fn of [...(cur.listeners.get(event.type) ?? [])]) fn(event);
+            }
+            if (event.bubbles === false) break;
+            cur = cur.parentNode;
+        }
         return true;
+    }
+    append(...items: Array<MiniNode | string>) {
+        for (const item of items) {
+            this.appendChild(typeof item === "string" ? new MiniNode(3, this.ownerDocument).setText(item) : item);
+        }
+    }
+    replaceChildren(...items: Array<MiniNode | string>) {
+        for (const child of this.childNodes) child.parentNode = null;
+        this.childNodes = [];
+        this.append(...items);
     }
     focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
     blur() { if (this.ownerDocument?.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
-    click() { this.dispatchEvent({ type: "click" }); }
+    click() { this.dispatchEvent({ type: "click", bubbles: true }); }
     getBoundingClientRect() { return { top: 0, left: 0, right: 320, bottom: 32, width: 320, height: 32, x: 0, y: 0 }; }
     querySelectorAll(predicate: (el: MiniElement) => boolean): MiniElement[] {
         const out: MiniElement[] = [];

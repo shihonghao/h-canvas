@@ -9,6 +9,7 @@ import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { MenuItemContentView } from "@workbench/components/plugins/menu-content-view";
 import { resolvePluginMenu } from "@workbench/lib/plugins/menus";
 import { pluginProjectBinding } from "@workbench/lib/plugins/runtime";
+import { isNodeGenerationErrorReported, isNodeGenerationStopped } from "@workbench/lib/canvas/confirm-node-stop";
 import { canvasThemes } from "@workbench/lib/canvas-theme";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
 import { useThemeStore } from "@workbench/stores/use-theme-store";
@@ -27,7 +28,7 @@ export function usePluginMenu(target: PluginMenuTarget, defaults: PluginMenuItem
         return () => { interaction.active = false; };
     }, [interaction]);
     const reportFailure = (error: unknown, id: string) => {
-        if (binding !== pluginProjectBinding || binding?.signal.aborted || error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code)) return;
+        if (binding !== pluginProjectBinding || binding?.signal.aborted || isNodeGenerationErrorReported(error) || isNodeGenerationStopped(error) || error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code)) return;
         console.error(`[plugins] menu action ${id} failed`, error);
         toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
     };
