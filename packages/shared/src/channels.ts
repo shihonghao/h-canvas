@@ -74,29 +74,50 @@ export function modelConnectionFingerprint(token: string, channel: ModelChannel,
     return sha256(new TextEncoder().encode(JSON.stringify([token, channel.id, channel.baseUrl, group.id, group.apiKey])).buffer);
 }
 
-const SENSITIVE_SINGLE_WORDS = new Set([
-    "token", "secret", "password", "passwd", "credential", "credentials", "authorization", "cookie",
+const SENSITIVE_EXACT_BLOCK = new Set(["authorization", "cookie", "secret"]);
+const NON_SENSITIVE_CONFIG_KEYS = new Set(["maxtokens", "mintokens"]);
+const NON_SENSITIVE_METADATA_SUFFIXES = new Set([
+    "mode", "type", "header", "headername", "timeout", "timeoutsec", "timeoutms",
+    "ttl", "ttlsec", "ttlms", "expiry", "expiresin", "limit", "count", "enabled", "label", "hint",
 ]);
-const SENSITIVE_WORD_PAIRS = new Set([
-    "apikey", "privatekey", "accesskey", "sessionkey", "clientsecret", "bearertoken", "refreshtoken", "idtoken",
+const SENSITIVE_COMPACT_ROOTS = [
+    "apikey", "apitoken", "accesstoken", "refreshtoken", "idtoken", "authtoken",
+    "bearertoken", "sessiontoken", "clientsecret", "privatekey", "accesskey",
+    "secretkey", "sessionkey", "signingkey", "encryptionkey", "masterkey",
+    "passphrase", "passwd", "password", "authorization", "credential", "cookie",
+];
+const SENSITIVE_WORDS = new Set([
+    ...SENSITIVE_COMPACT_ROOTS,
+    "credentials", "token", "secret", "bearer",
 ]);
 
 function configKeyWords(key: string) {
     return key
+        .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
         .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
         .toLowerCase()
         .split(/[^a-z0-9]+/)
         .filter(Boolean);
 }
 
-/** 递归检测公开配置键名是否命中敏感凭据模式；放行 authMode/authType 等公开元数据键。 */
+/** 递归检测公开配置键名是否命中敏感凭据模式；放行 authMode/tokenTimeoutSec/auth.header 等公开元数据键。 */
 export function isSensitiveProviderConfigKey(key: string): boolean {
-    const compact = key.replace(/[_-]+/g, "").toLowerCase();
-    if (SENSITIVE_SINGLE_WORDS.has(compact) || SENSITIVE_WORD_PAIRS.has(compact)) return true;
+    const compact = key.toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (!compact) return false;
+    if (NON_SENSITIVE_CONFIG_KEYS.has(compact)) return false;
     const words = configKeyWords(key);
-    if (words.some((word) => SENSITIVE_SINGLE_WORDS.has(word))) return true;
+    if (!SENSITIVE_EXACT_BLOCK.has(compact) && words.length >= 2) {
+        const last1 = words[words.length - 1];
+        const last2 = words[words.length - 2] + last1;
+        if (NON_SENSITIVE_METADATA_SUFFIXES.has(last1) || NON_SENSITIVE_METADATA_SUFFIXES.has(last2)) {
+            return false;
+        }
+    }
+    if (SENSITIVE_WORDS.has(compact)) return true;
+    if (SENSITIVE_COMPACT_ROOTS.some((root) => compact.includes(root))) return true;
+    if (words.some((word) => SENSITIVE_WORDS.has(word))) return true;
     for (let i = 0; i < words.length - 1; i++) {
-        if (SENSITIVE_WORD_PAIRS.has(words[i] + words[i + 1])) return true;
+        if (SENSITIVE_WORDS.has(words[i] + words[i + 1])) return true;
     }
     return false;
 }

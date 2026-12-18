@@ -114,7 +114,7 @@ export class CanvasSession implements PublicCanvasSession {
         return nodeIds.length === this.snapshot.selection.nodeIds.length && nodeIds.every((id, index) => id === this.snapshot.selection.nodeIds[index]) && connectionId === this.snapshot.selection.connectionId ? this.snapshot.selection : { nodeIds, connectionId };
     }
 
-    private commit(graph: CanvasGraph, options: TransactionOptions, history = true, removedNodeIds?: readonly string[]) {
+    private commit(graph: CanvasGraph, options: TransactionOptions, history = true, removedNodeIds?: readonly string[], preserveFuture = false) {
         this.assertActive();
         const before = this.snapshot;
         const changed = graph.nodes !== this.document.nodes || graph.connections !== this.document.connections;
@@ -124,7 +124,7 @@ export class CanvasSession implements PublicCanvasSession {
         const viewport = candidateViewport.x === before.viewport.x && candidateViewport.y === before.viewport.y && candidateViewport.k === before.viewport.k ? before.viewport : candidateViewport;
         if (!changed && selection === before.selection && viewport === before.viewport) return before;
         const source = readonlySnapshot({ ...options.source });
-        const nextHistory = changed ? { past: history ? [...this.history.past.slice(-49), this.document] : this.history.past, future: [] } : this.history;
+        const nextHistory = changed ? { past: history ? [...this.history.past.slice(-49), this.document] : this.history.past, future: preserveFuture ? this.history.future : [] } : this.history;
         const document = readonlySnapshot(graph) as CanvasGraph;
         const snapshot = readonlySnapshot({ ...visualGraph, projectId: this.projectId, revision: before.revision + Number(changed), selection, viewport, canUndo: nextHistory.past.length > 0, canRedo: nextHistory.future.length > 0 }) as CanvasSessionSnapshot;
         if (changed) this.preview = undefined;
@@ -171,10 +171,10 @@ export class CanvasSession implements PublicCanvasSession {
     }
 
     /** 宿主媒体结果、排序等完整更新仍经过同一纯文档操作。 */
-    updateDocument(updater: (graph: CanvasGraph) => CanvasGraph, options: TransactionOptions & { history?: boolean }) {
+    updateDocument(updater: (graph: CanvasGraph) => CanvasGraph, options: TransactionOptions & { history?: boolean; preserveFuture?: boolean }) {
         this.assertActive();
         const graph = applyOps(this.document, [{ type: "replace_graph", graph: updater(this.document) }]);
-        return this.commit(graph, options, options.history !== false);
+        return this.commit(graph, options, options.history !== false, undefined, options.preserveFuture === true);
     }
 
     /** 仅宿主手势可持有；被其他事务替换后不能提交旧草稿。 */
