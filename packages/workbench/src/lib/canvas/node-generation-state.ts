@@ -1,7 +1,9 @@
+import { nanoid } from "nanoid";
 import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
 import type { CanvasSnapshot, ChannelExecutionProgress, ReadonlyCanvasNode } from "@infinite-canvas/plugin-sdk";
-import { CanvasNodeType, isCanvasTaskBinding, isWebVideoTaskOwner, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
+import { CanvasNodeType, isCanvasTaskBinding, isWebVideoTaskOwner, type CanvasNodeData, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
 import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
+import type { ModelRequestOptions } from "@workbench/services/api/models/types";
 
 export type CanvasGenerationRequest = {
     targetNodeId: string;
@@ -11,6 +13,8 @@ export type CanvasGenerationRequest = {
     mediaTarget?: { revision: number; type: string; originType?: string; slotId?: string };
     webVideoSubmissionId?: string;
     webVideoTask?: CanvasWebVideoTask;
+    historyReverted?: boolean;
+    interruptedReason?: string;
     release: () => void;
 };
 
@@ -92,7 +96,12 @@ export function shouldCreateImageOutputNode(
     return sourceResource?.kind === "image" && Boolean(sourceResource.storageKey || sourceResource.url);
 }
 
-const nodeProgressMap = new Map<string, ChannelExecutionProgress>();
+type NodeProgressEntry = {
+    token: string;
+    progress: ChannelExecutionProgress;
+};
+
+const nodeProgressMap = new Map<string, NodeProgressEntry>();
 const nodeProgressListeners = new Set<() => void>();
 
 function progressKey(nodeId: string, slotId?: string) {
@@ -103,30 +112,26 @@ function notifyNodeProgress() {
     for (const listener of [...nodeProgressListeners]) listener();
 }
 
-/** 仅驻留内存的节点瞬时生成进度，不写入画布文档持久化数据。 */
-export function setNodeGenerationProgress(nodeId: string, progress: ChannelExecutionProgress, slotId?: string) {
-    nodeProgressMap.set(progressKey(nodeId, slotId), progress);
-    if (slotId) nodeProgressMap.set(nodeId, progress);
+/** 仅驻留内存的节点瞬时生成进度，不写入画布文档持久化数据；按槽严格隔离并绑定请求 token。 */
+export function setNodeGenerationProgress(nodeId: string, progress: ChannelExecutionProgress, token: string, slotId?: string) {
+    nodeProgressMap.set(progressKey(nodeId, slotId), { token, progress });
     notifyNodeProgress();
 }
 
-export function clearNodeGenerationProgress(nodeId: string, slotId?: string) {
+export function clearNodeGenerationProgress(nodeId: string, options?: { slotId?: string; token?: string }) {
     let changed = false;
+    const { slotId, token } = options ?? {};
     if (slotId) {
-        changed = nodeProgressMap.delete(progressKey(nodeId, slotId)) || changed;
-        const prefix = `${nodeId}:`;
-        const remaining = [...nodeProgressMap.entries()].find(([key]) => key.startsWith(prefix));
-        if (remaining) {
-            nodeProgressMap.set(nodeId, remaining[1]);
+        const key = progressKey(nodeId, slotId);
+        const existing = nodeProgressMap.get(key);
+        if (existing && (!token || existing.token === token)) {
+            nodeProgressMap.delete(key);
             changed = true;
-        } else {
-            changed = nodeProgressMap.delete(nodeId) || changed;
         }
     } else {
-        changed = nodeProgressMap.delete(nodeId) || changed;
         const prefix = `${nodeId}:`;
-        for (const key of [...nodeProgressMap.keys()]) {
-            if (key.startsWith(prefix)) {
+        for (const [key, entry] of [...nodeProgressMap.entries()]) {
+            if ((key === nodeId || key.startsWith(prefix)) && (!token || entry.token === token)) {
                 nodeProgressMap.delete(key);
                 changed = true;
             }
@@ -135,8 +140,9 @@ export function clearNodeGenerationProgress(nodeId: string, slotId?: string) {
     if (changed) notifyNodeProgress();
 }
 
+/** 指定 slotId 时仅查该槽进度，不回退到节点级或其他槽；未指定 slotId 时仅查节点级进度。 */
 export function getNodeGenerationProgress(nodeId: string, slotId?: string): ChannelExecutionProgress | undefined {
-    return (slotId ? nodeProgressMap.get(progressKey(nodeId, slotId)) : undefined) ?? nodeProgressMap.get(nodeId);
+    return nodeProgressMap.get(progressKey(nodeId, slotId))?.progress;
 }
 
 export function subscribeNodeGenerationProgress(listener: () => void) {
@@ -153,6 +159,81 @@ export function formatGenerationProgress(progress?: ChannelExecutionProgress): s
         return `${text} · ${clamped}%`;
     }
     return text;
+}
+
+/** 统一构造图片生成/编辑请求选项：浏览器插件模型不绑定服务端任务，仅透传取消信号与带闸门的瞬时进度。 */
+export function createImageGenerationRequestOptions(params: {
+    nodeId: string;
+    sourceId: string;
+    ownerSignal: AbortSignal;
+    slotId?: string;
+    slot?: AbortController;
+    isProviderModel: boolean;
+    taskOptions: (nodeId: string, sourceId: string, owner: AbortSignal, slotId?: string, slot?: AbortController) => ModelRequestOptions;
+}) {
+    const { nodeId, sourceId, ownerSignal, slotId, slot, isProviderModel, taskOptions } = params;
+    const progressToken = nanoid();
+    let settled = false;
+    const options: ModelRequestOptions = isProviderModel
+        ? { signal: slot ? AbortSignal.any([ownerSignal, slot.signal]) : ownerSignal }
+        : taskOptions(nodeId, sourceId, ownerSignal, slotId, slot);
+    const signal = options.signal!;
+    options.onProgress = (progress) => {
+        if (settled || signal.aborted) return;
+        setNodeGenerationProgress(nodeId, progress, progressToken, slotId);
+    };
+    const cleanup = () => {
+        settled = true;
+        clearNodeGenerationProgress(nodeId, { slotId, token: progressToken });
+    };
+    return { options, signal, progressToken, cleanup };
+}
+
+/** 将异常中断后仍处于 loading 的节点或槽位收口为可重试终态，同时保留已完成槽位图片。 */
+export function settleInterruptedNode(node: CanvasNodeData, options: { reason: string; slotId?: string }): CanvasNodeData | null {
+    const meta = node.metadata;
+    if (!meta || meta.tasks?.length) return null;
+    const { reason, slotId } = options;
+    let changed = false;
+    const images = meta.images?.map((image) => {
+        if (image.status === "loading" && (slotId === undefined || image.id === slotId)) {
+            changed = true;
+            return { ...image, status: "error" as const, errorDetails: reason };
+        }
+        return image;
+    });
+    const texts = meta.texts?.map((text) => {
+        if (text.status === "loading" && (slotId === undefined || text.id === slotId)) {
+            changed = true;
+            return { ...text, status: "error" as const, errorDetails: reason };
+        }
+        return text;
+    });
+    const stillLoading = Boolean(images?.some((image) => image.status === "loading") || texts?.some((text) => text.status === "loading"));
+    const hasCompleted = Boolean(
+        images?.some((image) => image.status === "success")
+        || texts?.some((text) => text.status === "success")
+        || meta.storageKey
+        || meta.content,
+    );
+    let nextStatus = meta.status;
+    let nextErrorDetails = meta.errorDetails;
+    if (meta.status === "loading" && !stillLoading) {
+        nextStatus = hasCompleted ? "success" : "error";
+        nextErrorDetails = hasCompleted ? undefined : reason;
+        changed = true;
+    }
+    if (!changed) return null;
+    return {
+        ...node,
+        metadata: {
+            ...meta,
+            status: nextStatus,
+            errorDetails: nextErrorDetails,
+            ...(images ? { images } : {}),
+            ...(texts ? { texts } : {}),
+        },
+    };
 }
 
 /** 手工改稿只结束本地观察；保留其他批次任务，不发出远端停止意图。 */

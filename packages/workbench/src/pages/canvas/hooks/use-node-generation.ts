@@ -20,7 +20,6 @@ import { getNodeDefinition, getNodeSpec, readNodeResource } from "@workbench/lib
 import { registerCanvasNodeAsset } from "@workbench/lib/canvas/register-canvas-asset";
 import { useCanvasTasks } from "../use-canvas-tasks";
 import { models } from "@workbench/services/api/models/runtime";
-import type { ModelRequestOptions } from "@workbench/services/api/models/types";
 import { isProviderModelValue } from "@workbench/lib/plugins/channel-providers";
 import { requestEdit, requestGeneration, requestImageQuestion } from "@workbench/services/api/image";
 import { requestAudioGeneration } from "@workbench/services/api/audio";
@@ -35,7 +34,7 @@ import { buildGenerationConfig, generationReferences, getGenerationCount, hasRes
 import { buildNodeGenerationContext, buildNodeResponseMessages } from "@workbench/components/canvas/canvas-node-generation";
 import type { CanvasNodeGenerationMode } from "@workbench/components/canvas/canvas-node-prompt-panel";
 import type { ReferenceVideo, ReferenceAudio } from "@workbench/types/media";
-import { clearNodeGenerationProgress, resolveNodeRetryTarget, setNodeGenerationProgress, setTextNodeContent, shouldCreateImageOutputNode, startNodeGenerationRequest, stopNodeGenerationRequests, type CanvasGenerationRequest } from "@workbench/lib/canvas/node-generation-state";
+import { clearNodeGenerationProgress, createImageGenerationRequestOptions, resolveNodeRetryTarget, setTextNodeContent, settleInterruptedNode, shouldCreateImageOutputNode, startNodeGenerationRequest, stopNodeGenerationRequests, type CanvasGenerationRequest } from "@workbench/lib/canvas/node-generation-state";
 import { confirmNodeStop, type NodeStopConfirmation } from "@workbench/lib/canvas/confirm-node-stop";
 import { readWebVideoTaskResult, sameWebVideoTask, saveWebVideoTask } from "./web-video-task";
 import { createImageEditCommands, type ApplyCanvasImageResult } from "./image-edit-generation";
@@ -141,14 +140,24 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             const node = nodes.get(request.targetNodeId);
             const target = request.mediaTarget;
             if (!node || target && (node.type !== target.type || target.originType !== undefined && nodes.get(request.originNodeId)?.type !== target.originType || target.slotId !== undefined && !node.metadata?.images?.some((image) => image.id === target.slotId)) ||
-                request.webVideoSubmissionId && !request.webVideoTask && (node.type !== CanvasNodeType.Video || node.metadata?.webVideoSubmissionId !== request.webVideoSubmissionId)) request.controller.abort(new PluginError("PLUGIN_INACTIVE"));
+                request.webVideoSubmissionId && !request.webVideoTask && (node.type !== CanvasNodeType.Video || node.metadata?.webVideoSubmissionId !== request.webVideoSubmissionId)) {
+                if (node && request.originNodeId !== request.targetNodeId && !nodes.has(request.originNodeId)) {
+                    request.interruptedReason = "源节点已删除，生成已中断";
+                }
+                request.controller.abort(new PluginError("PLUGIN_INACTIVE"));
+            }
         }
     }), [session]);
     useEffect(() => session.on("document.committed", (event) => {
         if (event.operation === "transact" && !event.removedNodeIds?.length) return;
         for (const request of generationRequestsRef.current.values()) {
-            if (event.operation === "undo" || event.operation === "redo") request.controller.abort();
-            else if (request.mediaTarget && request.mediaTarget.revision < event.revision && event.removedNodeIds?.some((id) => id === request.targetNodeId || id === request.originNodeId)) {
+            if (event.operation === "undo" || event.operation === "redo") {
+                request.historyReverted = true;
+                request.controller.abort();
+            } else if (request.mediaTarget && request.mediaTarget.revision < event.revision && event.removedNodeIds?.some((id) => id === request.targetNodeId || id === request.originNodeId)) {
+                if (event.removedNodeIds.includes(request.originNodeId) && !event.removedNodeIds.includes(request.targetNodeId)) {
+                    request.interruptedReason = "源节点已删除，生成已中断";
+                }
                 request.controller.abort(new PluginError("PLUGIN_INACTIVE"));
             }
         }
@@ -157,8 +166,20 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
 
     const startGenerationRequest = useMemo(() => startNodeGenerationRequest.bind(null, generationRequestsRef.current, session.signal), [session]);
 
+    const settleInterruptedRequest = useCallback((targetNodeId: string, controller: AbortController, reason?: string, slotId?: string) => {
+        if (session.signal.aborted) return;
+        const request = generationRequestsRef.current.get(targetNodeId);
+        if (!request || request.controller !== controller || request.historyReverted || controller.signal.reason?.message === "task-stop") return;
+        const finalReason = reason || request.interruptedReason || "生成已中断";
+        setGenerationNodes((prev) => {
+            const current = prev.find((node) => node.id === targetNodeId);
+            if (!current) return prev;
+            const settled = settleInterruptedNode(current, { reason: finalReason, slotId });
+            return settled ? prev.map((node) => node.id === targetNodeId ? settled : node) : prev;
+        });
+    }, [session, setGenerationNodes]);
+
     const finishGenerationRequest = useCallback((targetNodeId: string, controller: AbortController) => {
-        clearNodeGenerationProgress(targetNodeId);
         task.finish(targetNodeId, controller.signal);
         const request = generationRequestsRef.current.get(targetNodeId);
         if (request?.controller !== controller || controller.signal.reason?.message === "task-stop") return false;
@@ -305,10 +326,13 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 if (!ids.size || historyChanged) return;
                 setGenerationNodes((prev) => prev.map((node) => {
                     if (!ids.has(node.id) || node.metadata?.tasks?.length || node.metadata?.status !== NODE_STATUS_LOADING) return node;
+                    const images = node.metadata.images?.map((image) => image.status === NODE_STATUS_LOADING ? { ...image, status: NODE_STATUS_ERROR, errorDetails: "请求已取消" } : image);
+                    const texts = node.metadata.texts?.map((text) => text.status === NODE_STATUS_LOADING ? { ...text, status: NODE_STATUS_ERROR, errorDetails: "请求已取消" } : text);
+                    const hasCompleted = Boolean(images?.some((image) => image.status === NODE_STATUS_SUCCESS) || texts?.some((text) => text.status === NODE_STATUS_SUCCESS) || node.metadata.storageKey || node.metadata.content);
                     return { ...node, metadata: {
-                        ...node.metadata, status: NODE_STATUS_IDLE, errorDetails: undefined,
-                        images: node.metadata.images?.map((image) => image.status === NODE_STATUS_LOADING ? { ...image, status: NODE_STATUS_ERROR, errorDetails: "请求已取消" } : image),
-                        texts: node.metadata.texts?.map((text) => text.status === NODE_STATUS_LOADING ? { ...text, status: NODE_STATUS_ERROR, errorDetails: "请求已取消" } : text),
+                        ...node.metadata, status: hasCompleted ? NODE_STATUS_SUCCESS : NODE_STATUS_IDLE, errorDetails: undefined,
+                        images,
+                        texts,
                     } };
                 }));
             }, original);
@@ -380,31 +404,40 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 const controller = startGenerationRequest(nodeId, nodeId, nodeId, new AbortController(), AbortSignal.any([commandContext.signal, context.signal]));
                 generationRequestsRef.current.get(nodeId)!.mediaTarget = { type: sourceNode.type, revision: session.getSnapshot().revision };
                 let accepted = false;
+                let interruptedReason: string | undefined;
+                let cleanupProgress: (() => void) | undefined;
                 try {
                     await commitCanvas([{ type: "update_node", id: nodeId, metadata: { mediaKind: "image", prompt: scene, status: NODE_STATUS_LOADING, errorDetails: undefined } }]);
                     const refs = context.referenceImages;
-                    const options: ModelRequestOptions = isProviderModelValue(imageConfig.model)
-                        ? { signal: controller.signal }
-                        : task.options(nodeId, nodeId, controller.signal);
-                    options.onProgress = (progress) => {
-                        if (!controller.signal.aborted) setNodeGenerationProgress(nodeId, progress);
-                    };
+                    const req = createImageGenerationRequestOptions({
+                        nodeId,
+                        sourceId: nodeId,
+                        ownerSignal: controller.signal,
+                        isProviderModel: isProviderModelValue(imageConfig.model),
+                        taskOptions: task.options,
+                    });
+                    cleanupProgress = req.cleanup;
                     const image = refs.length
-                        ? await requestEdit({ ...imageConfig, count: "1" }, context.prompt, refs, options).then((items) => items[0])
-                        : await requestGeneration({ ...imageConfig, count: "1" }, context.prompt, options).then((items) => items[0]);
-                    const applied = await applyImageResult({ nodeId, signal: controller.signal, taskId: options.taskId }, image.dataUrl, (prev, uploaded) => {
+                        ? await requestEdit({ ...imageConfig, count: "1" }, context.prompt, refs, req.options).then((items) => items[0])
+                        : await requestGeneration({ ...imageConfig, count: "1" }, context.prompt, req.options).then((items) => items[0]);
+                    const applied = await applyImageResult({ nodeId, signal: controller.signal, taskId: req.options.taskId }, image.dataUrl, (prev, uploaded) => {
                         if (getNodeDefinition(sourceNode.type) !== definition) throw new PluginError("PLUGIN_INACTIVE");
                         return prev.map((node) => node.id === nodeId && node.type === sourceNode.type ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: scene, model: generationConfig.model, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node);
                     }, () => { accepted = true; });
                     if (!applied) throw new PluginError("PLUGIN_INACTIVE");
                     if (panel && getNodeDefinition(sourceNode.type) === definition) panel.close();
                 } catch (error) {
+                    if (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
+                        interruptedReason = "所属插件已停用，生成已中断";
+                    }
                     if (!accepted && !controller.signal.aborted && !isGenerationCanceled(error) && getNodeDefinition(sourceNode.type) === definition) {
                         const errorDetails = generationErrorMessage(error);
                         setGenerationNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node)));
                     }
                     throw error;
                 } finally {
+                    cleanupProgress?.();
+                    settleInterruptedRequest(nodeId, controller, interruptedReason);
                     if (finishGenerationRequest(nodeId, controller)) setRunningNodeId((current) => current === nodeId ? null : current);
                 }
                 return;
@@ -434,12 +467,13 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     commitCanvas([
                         { type: "add_node", node: { ...target, metadata: { ...target.metadata, ...changes } } },
                         { type: "connect_nodes", connection: { id: nanoid(), fromNodeId: nodeId, toNodeId: rootId } },
-                    ]);
+                    ], [rootId]);
                     startGenerationRequest(rootId, nodeId, nodeId, controller);
                 }
                 controller.signal.throwIfAborted();
             };
             let resultAccepted = false;
+            let interruptedReason: string | undefined;
             try {
                 if (!effectivePrompt && (mode === "audio" || mode === "text" && !generationContext.referenceImages.length)) throw new PluginError("PLUGIN_OPERATION_FAILED");
                 if (mode === "image") {
@@ -457,7 +491,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                         primaryImageId: undefined,
                     });
                     generationRequestsRef.current.get(rootId)!.mediaTarget = { revision: session.getSnapshot().revision, type: CanvasNodeType.Image, originType: sourceNode.type };
-                    setDialogNodeId(nodeId);
+                    setDialogNodeId(rootId);
 
                     let hasFailure = false;
                     let firstError = "";
@@ -465,13 +499,16 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     const completed = await Promise.allSettled(
                         imageIds.map(async (imageId) => {
                             const slot = new AbortController();
-                            const options: ModelRequestOptions = providerRequest
-                                ? { signal: AbortSignal.any([controller.signal, slot.signal]) }
-                                : task.options(rootId, nodeId, controller.signal, imageId, slot);
-                            const signal = options.signal!;
-                            options.onProgress = (progress) => {
-                                if (!signal.aborted) setNodeGenerationProgress(rootId, progress, imageId);
-                            };
+                            const req = createImageGenerationRequestOptions({
+                                nodeId: rootId,
+                                sourceId: nodeId,
+                                ownerSignal: controller.signal,
+                                slotId: imageId,
+                                slot,
+                                isProviderModel: providerRequest,
+                                taskOptions: task.options,
+                            });
+                            const { options, signal, cleanup } = req;
                             const check = () => {
                                 if (!session.getSnapshot().nodes.find((item) => item.id === rootId)?.metadata?.images?.some((image) => image.id === imageId)) slot.abort(new PluginError("PLUGIN_INACTIVE"));
                             };
@@ -514,12 +551,16 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                                 return true;
                             } catch (error) {
                                 if (accepted) throw error;
+                                if (!signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
+                                    interruptedReason = "所属插件已停用，生成已中断";
+                                    return false;
+                                }
                                 if (signal.aborted || isGenerationCanceled(error)) return false;
                                 const errorDetails = generationErrorMessage(error);
                                 if (!firstError) firstError = errorDetails;
                                 hasFailure = true;
                                 setGenerationNodes((prev) => prev.map((node) => (node.id === rootId ? { ...node, metadata: { ...node.metadata, images: node.metadata?.images?.map((image) => (image.id === imageId ? { ...image, status: NODE_STATUS_ERROR, errorDetails } : image)) } } : node)));
-                            } finally { clearNodeGenerationProgress(rootId, imageId); release(); task.finish(rootId, signal); }
+                            } finally { cleanup(); release(); task.finish(rootId, signal); }
                             return false;
                         }),
                     );
@@ -527,11 +568,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     const failedReceipt = completed.find((result) => result.status === "rejected");
                     if (!resultAccepted && !hasFailure) throw failedReceipt?.reason ?? new PluginError("PLUGIN_INACTIVE");
                     setGenerationNodes((prev) =>
-                        prev.map((node) =>
-                            node.id === rootId
-                                ? { ...node, metadata: { ...node.metadata, status: resultAccepted ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: resultAccepted ? undefined : firstError || "全部图片生成失败" } }
-                                : node,
-                        ),
+                        prev.map((node) => {
+                            if (node.id !== rootId) return node;
+                            const settled = interruptedReason ? settleInterruptedNode(node, { reason: interruptedReason }) ?? node : node;
+                            return { ...settled, metadata: { ...settled.metadata, status: resultAccepted ? NODE_STATUS_SUCCESS : NODE_STATUS_ERROR, errorDetails: resultAccepted ? undefined : firstError || "全部图片生成失败" } };
+                        }),
                     );
                     if (failedReceipt) throw failedReceipt.reason;
                     if (hasFailure) toast.error(resultAccepted ? "部分图片生成失败" : firstError || "生成失败", workbenchMessageOptions.error);
@@ -646,16 +687,20 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     releaseWebSubmission(rootId, webVideoSubmissionId);
                     throw error;
                 }
+                if (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
+                    interruptedReason = interruptedReason ?? "所属插件已停用，生成已中断";
+                }
                 if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
                 const errorDetails = generationErrorMessage(error);
                 setGenerationNodes((prev) => prev.map((node) => node.id === rootId ? { ...node, metadata: { ...node.metadata, status: NODE_STATUS_ERROR, errorDetails } } : node));
                 throw error;
             } finally {
+                settleInterruptedRequest(rootId, controller, interruptedReason);
                 if (rootId !== nodeId) finishGenerationRequest(rootId, controller);
                 if (finishGenerationRequest(nodeId, controller)) setRunningNodeId((current) => current === nodeId ? null : current);
             }
         },
-        [applyImageResult, capturePanel, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, openConfigDialog, startGenerationRequest],
+        [applyImageResult, capturePanel, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, isAiConfigReady, openConfigDialog, settleInterruptedRequest, startGenerationRequest],
     );
 
     const handleRetryNode = useCallback(
@@ -715,6 +760,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
             }
 
             let resultAccepted = false;
+            let interruptedReason: string | undefined;
+            let cleanupProgress: (() => void) | undefined;
             try {
                 commitCanvas([{ type: "update_node", id: node.id, metadata: { status: NODE_STATUS_LOADING, errorDetails: undefined, webVideoSubmissionId, images: node.metadata?.images?.map((image) => image.id === imageId ? { ...image, status: NODE_STATUS_LOADING, errorDetails: undefined } : image) } }]);
                 const saved = node.metadata?.references && (hasSavedImageMetadata || node.type === CanvasNodeType.Video) ? resolveMetadataReferences(node.metadata.references) : undefined;
@@ -754,16 +801,19 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     return;
                 }
 
-                const options: ModelRequestOptions = isProviderModelValue(generationConfig.model)
-                    ? { signal: controller.signal }
-                    : task.options(node.id, node.id, controller.signal, imageId);
-                options.onProgress = (progress) => {
-                    if (!controller.signal.aborted) setNodeGenerationProgress(node.id, progress, imageId);
-                };
+                const req = createImageGenerationRequestOptions({
+                    nodeId: node.id,
+                    sourceId: node.id,
+                    ownerSignal: controller.signal,
+                    slotId: imageId,
+                    isProviderModel: isProviderModelValue(generationConfig.model),
+                    taskOptions: task.options,
+                });
+                cleanupProgress = req.cleanup;
                 const image = useReferenceImages
-                    ? await requestEdit(generationConfig, prompt, retryImages, options).then((items) => items[0])
-                    : await requestGeneration(generationConfig, prompt, options).then((items) => items[0]);
-                const applied = await applyImageResult({ nodeId: node.id, signal: controller.signal, taskId: options.taskId }, image.dataUrl, (prev, uploadedImage) => {
+                    ? await requestEdit(generationConfig, prompt, retryImages, req.options).then((items) => items[0])
+                    : await requestGeneration(generationConfig, prompt, req.options).then((items) => items[0]);
+                const applied = await applyImageResult({ nodeId: node.id, signal: controller.signal, taskId: req.options.taskId }, image.dataUrl, (prev, uploadedImage) => {
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const retryImage: CanvasNodeImage = {
                         id: imageId || node.metadata?.primaryImageId || nanoid(),
@@ -812,6 +862,9 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     releaseWebSubmission(node.id, webVideoSubmissionId);
                     throw error;
                 }
+                if (!controller.signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE") {
+                    interruptedReason = "所属插件已停用，生成已中断";
+                }
                 if (resultAccepted || controller.signal.aborted || isGenerationCanceled(error)) throw error;
                 const errorDetails = generationErrorMessage(error);
                 setGenerationNodes((prev) =>
@@ -831,10 +884,12 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 );
                 throw error;
             } finally {
+                cleanupProgress?.();
+                settleInterruptedRequest(node.id, controller, interruptedReason, imageId);
                 if (finishGenerationRequest(node.id, controller)) setRunningNodeId((current) => current === node.id ? null : current);
             }
         },
-        [applyImageResult, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, handleGenerateNode, isAiConfigReady, openConfigDialog, pollVideoNodeTask, startGenerationRequest],
+        [applyImageResult, completeAudioNodeTask, completeVideoNodeTask, effectiveConfig, finishGenerationRequest, handleGenerateNode, isAiConfigReady, openConfigDialog, pollVideoNodeTask, settleInterruptedRequest, startGenerationRequest],
     );
 
 

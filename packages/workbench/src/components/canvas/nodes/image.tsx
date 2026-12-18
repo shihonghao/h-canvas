@@ -57,17 +57,18 @@ export function ImageContent({ ctx }: CanvasNodeContentProps) {
         try { ctx.setExpanded(!batchExpanded); } catch (error) { if (!ctx.scope.signal.aborted) toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); }
     };
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision, getImagePreviewRevision);
-    const nodeProgress = useSyncExternalStore(
-        subscribeNodeGenerationProgress,
-        () => getNodeGenerationProgress(node.id),
-        () => getNodeGenerationProgress(node.id),
-    );
     const images = node.metadata?.images || [];
     const batchCount = images.length;
     const isBatchRoot = batchCount > 1;
     const primaryImageId = node.metadata?.primaryImageId || images[0]?.id;
     const primaryImage = images.find((image) => image.id === primaryImageId);
     const primarySource = hasImage ? previewUrlFor(resource.storageKey) : undefined;
+    const singleSlotId = !isBatchRoot ? primaryImageId : undefined;
+    const nodeProgress = useSyncExternalStore(
+        subscribeNodeGenerationProgress,
+        () => singleSlotId ? getNodeGenerationProgress(node.id, singleSlotId) : getNodeGenerationProgress(node.id),
+        () => singleSlotId ? getNodeGenerationProgress(node.id, singleSlotId) : getNodeGenerationProgress(node.id),
+    );
 
     let content;
     if (!isBatchRoot && node.metadata?.status === "loading") {
@@ -228,8 +229,8 @@ function ImageSlotStatus({ nodeId, image }: { nodeId: string; image?: ImageSlot 
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const progress = useSyncExternalStore(
         subscribeNodeGenerationProgress,
-        () => getNodeGenerationProgress(nodeId, image?.id),
-        () => getNodeGenerationProgress(nodeId, image?.id),
+        () => image?.id ? getNodeGenerationProgress(nodeId, image.id) : undefined,
+        () => image?.id ? getNodeGenerationProgress(nodeId, image.id) : undefined,
     );
 
     const failed = image?.status === "error";

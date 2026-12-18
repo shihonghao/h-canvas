@@ -3,6 +3,7 @@ import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { notifyCreateSessionsChanged } from "@workbench/lib/create-sessions-events";
+import { isProviderModelValue } from "@workbench/lib/plugins/channel-providers";
 import { models } from "@workbench/services/api/models/runtime";
 import { requestAudioGeneration } from "@workbench/services/api/audio";
 import { requestEdit, requestGeneration } from "@workbench/services/api/image";
@@ -114,19 +115,20 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
                 }
                 return;
             }
+            const browserProvider = isProviderModelValue(log.model);
             await Promise.allSettled(log.slots.map(async (slot) => {
                 if (slot.error || log.images.some((image) => image.id === slot.id)) return;
                 const started = performance.now();
                 let outcome: ImageOutcome;
                 try {
-                    const observation = log.tasks ? signal : undefined;
+                    const observation = log.tasks || browserProvider ? signal : undefined;
                     observation?.throwIfAborted();
                     const url = submit
                         ? await submit(slot.id, observation)
                         : modelAssetUrl(((await models.tasks!.wait(slot.id, { signal, target: { page: "image", recordId: log.id } })).result as ModelAsset[])[0]);
                     outcome = { image: await prepareImageResult(slot.id, url, started, observation) };
                 } catch (error) {
-                    if (log.tasks && signal.aborted) return;
+                    if ((log.tasks || browserProvider) && signal.aborted) return;
                     const text = error instanceof ModelExecutionError ? error.message : "图片生成未完成，请检查生成设置后重试。";
                     if (log.tasks && error instanceof ModelExecutionError && error.code === "MODEL_UNAVAILABLE") {
                         records.update(log.id, (current) => current.kind === "image" ? applyImageOutcome(current, slot.id, { error: text }, current.durationMs) : current);
@@ -173,9 +175,12 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
         const count = Math.max(1, Math.min(10, Number(activeConfig.count) || 1));
         const log = buildImageLog(options.prompt, model, activeConfig, options.references, options.sessionId, count);
         options.onLog?.(log);
-        if (models.tasks) log.tasks = log.slots.map((slot) => ({ taskId: slot.id }));
+        const providerModel = isProviderModelValue(model);
+        if (models.tasks && !providerModel) log.tasks = log.slots.map((slot) => ({ taskId: slot.id }));
         await runImageLog(log, async (slotId, signal) => {
-            const requestOptions = log.tasks ? { taskId: slotId, signal, target: { page: "image" as const, recordId: log.id } } : undefined;
+            const requestOptions = log.tasks
+                ? { taskId: slotId, signal, target: { page: "image" as const, recordId: log.id } }
+                : providerModel ? { signal } : undefined;
             const requestConfig = { ...activeConfig, model, count: "1" };
             const images = log.references.length
                 ? await requestEdit(requestConfig, options.prompt, log.references, requestOptions)

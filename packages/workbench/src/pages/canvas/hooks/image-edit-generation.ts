@@ -13,6 +13,8 @@ import { buildAngleLabel, buildAnglePrompt, buildGenerationConfig, isGenerationC
 import { buildImageGenerationMetadata, imageMetadata } from "@workbench/lib/canvas/canvas-node-factory";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
+import { createImageGenerationRequestOptions } from "@workbench/lib/canvas/node-generation-state";
+import { isProviderModelValue } from "@workbench/lib/plugins/channel-providers";
 import { executeCommand } from "@workbench/lib/plugins/commands";
 import { pluginRegistry } from "@workbench/lib/plugins/registry";
 import { imageReferenceLabel } from "@workbench/lib/image-reference-prompt";
@@ -73,8 +75,10 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
         let created = false;
         let started = false;
         let canceled = false;
+        let canceledByInactivePlugin = false;
         let targetLost = false;
         let resultAccepted = false;
+        let cleanupProgress: (() => void) | undefined;
         const revision = session.getSnapshot().revision;
         const checkNodes = () => {
             if (signal.aborted) return;
@@ -121,10 +125,17 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
             signal.throwIfAborted();
             await executeCommand(nodeOpenPanel, { nodeId: childId }, { scope: context.scope, signal, session });
             if (config) {
-                const options = generation.task.options(childId, node.id, signal);
-                const image = (await requestEdit(config, prompt, references, options))[0];
+                const request = createImageGenerationRequestOptions({
+                    nodeId: childId,
+                    sourceId: node.id,
+                    ownerSignal: signal,
+                    isProviderModel: isProviderModelValue(config.model),
+                    taskOptions: generation.task.options,
+                });
+                cleanupProgress = request.cleanup;
+                const image = (await requestEdit(config, prompt, references, request.options))[0];
                 signal.throwIfAborted();
-                const applied = await generation.applyImageResult({ nodeId: childId, signal, taskId: options.taskId }, image.dataUrl, (nodes, uploaded) => {
+                const applied = await generation.applyImageResult({ nodeId: childId, signal, taskId: request.options.taskId }, image.dataUrl, (nodes, uploaded) => {
                     checkNodes();
                     signal.throwIfAborted();
                     const imageSize = fitNodeSize(uploaded.width, uploaded.height, size.width, size.height);
@@ -136,12 +147,14 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
         } catch (error) {
             console.error("[canvas] image edit generation", mask ? "mask" : "angle", nodeId, childId, error);
             canceled = signal.aborted || isGenerationCanceled(error);
+            canceledByInactivePlugin = !signal.aborted && error instanceof PluginError && error.code === "PLUGIN_INACTIVE";
             if (generate && created && !resultAccepted && !canceled && !session.signal.aborted) {
                 const errorDetails = error instanceof ModelExecutionError ? error.message : getPluginErrorMessage(error);
                 session.updateDocument((document) => ({ ...document, nodes: document.nodes.map((item) => item.id === childId ? { ...item, metadata: { ...item.metadata, status: "error", errorDetails } } : item) }), { source: { kind: "system", id: "generation" }, history: false });
             }
             throw error;
         } finally {
+            cleanupProgress?.();
             unsubscribe();
             unsubscribeRegistry();
             unsubscribeHistory();
@@ -151,7 +164,12 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
                 generation.setRunningNodeId((value) => value === childId ? null : value);
                 if (canceled && !targetLost && !session.signal.aborted) {
                     const pending = session.getSnapshot().nodes.find((item) => item.id === childId);
-                    if (pending?.metadata?.status === "loading" && !pending.metadata.tasks?.length) session.updateDocument((document) => ({ ...document, nodes: document.nodes.map((item) => item.id === childId ? { ...item, metadata: { ...item.metadata, status: "idle", errorDetails: undefined } } : item) }), { source: { kind: "system", id: "generation" }, history: false });
+                    if (pending?.metadata?.status === "loading" && !pending.metadata.tasks?.length) {
+                        const nextMeta = canceledByInactivePlugin
+                            ? { ...pending.metadata, status: "error" as const, errorDetails: "所属插件已停用，生成已中断" }
+                            : { ...pending.metadata, status: "idle" as const, errorDetails: undefined };
+                        session.updateDocument((document) => ({ ...document, nodes: document.nodes.map((item) => item.id === childId ? { ...item, metadata: nextMeta } : item) }), { source: { kind: "system", id: "generation" }, history: false });
+                    }
                 }
             }
         }
