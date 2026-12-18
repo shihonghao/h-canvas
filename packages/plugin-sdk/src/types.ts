@@ -548,6 +548,8 @@ export type PluginChannelProvider = {
     listModels: (channel: ReadonlySnapshot<ModelChannel>) => readonly ChannelProviderModel[];
     /** 订阅插件内模型目录变更，触发宿主模型选择器与设置面板刷新。 */
     subscribe?: (listener: () => void) => () => void;
+    /** 宿主同步该提供方当前活跃的宿主渠道只读列表（初始化、渠道增删改与插件激活时触发）。 */
+    onChannelsSync?: (channels: readonly ReadonlySnapshot<ModelChannel>[]) => void;
     /** 生成前校验：返回 null 表示就绪；返回文案则阻断并引导配置。 */
     validateModel?: (channel: ReadonlySnapshot<ModelChannel>, modelId: string) => string | null;
     /** 嵌在「设置 → 渠道」右侧面板的渠道配置界面。 */

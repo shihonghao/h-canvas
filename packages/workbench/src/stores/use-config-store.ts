@@ -11,7 +11,7 @@ import { defaultCallScriptId } from "@workbench/lib/model-utils";
 import { defaultGenerationOptions, normalizeGenerationOptions, type GenerationOptions } from "@workbench/lib/generation-options";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { listCallScripts } from "./use-call-script-store";
-import { decodeProviderModel, encodeProviderGroupId, findProviderModel, listSelectableProviderModels, validateProviderModel } from "@workbench/lib/plugins/channel-providers";
+import { decodeProviderModel, encodeProviderGroupId, findProviderModel, listSelectableProviderModels, syncChannelProviderHosts, validateProviderModel } from "@workbench/lib/plugins/channel-providers";
 import { providerConfigSchema, sanitizeChannelPublicConfig, type ModelChannel, type ModelGroup, type ChannelModel } from "@infinite-canvas/shared/channels";
 import type { CallScript, ModelCapability } from "@infinite-canvas/shared/models";
 import type { AgentModelSettings, ModelCall, ReasoningEffort } from "@infinite-canvas/shared/model-execution";
@@ -210,6 +210,13 @@ export const useConfigStore = create<ConfigStore>()(persist(
         merge: (persisted, current) => ({ ...current, config: { ...defaultConfig, ...(persisted as Pick<ConfigStore, "config"> | undefined)?.config, channels: [], models: [] } }),
     },
 ));
+
+syncChannelProviderHosts(useConfigStore.getState().config.channels);
+useConfigStore.subscribe((state, previous) => {
+    if (state.config.channels !== previous.config.channels) {
+        syncChannelProviderHosts(state.config.channels);
+    }
+});
 
 export function useEffectiveConfig() {
     const config = useConfigStore((state) => state.config);

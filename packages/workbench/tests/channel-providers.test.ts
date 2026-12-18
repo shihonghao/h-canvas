@@ -1325,7 +1325,7 @@ test("G2 + S2：创作页浏览器插件不写虚假服务端 taskId，离页重
             {
                 upsert: (log) => {
                     logs.set(log.id, log);
-                    if (log.id === "std-pending-log" && (log.status === "success" || log.status === "error")) stdRecoveredDone.resolve();
+                    if (log.id === "std-pending-log" && (log.status === "success" || log.status === "failed")) stdRecoveredDone.resolve();
                 },
                 update: (id, fn) => { const cur = logs.get(id); if (cur) logs.set(id, fn(cur)); },
                 remove: (ids) => { for (const id of ids) logs.delete(id); },
@@ -1386,4 +1386,55 @@ test("G2 + S2：创作页浏览器插件不写虚假服务端 taskId，离页重
     assert.equal(recoveredRecord?.images?.length, 1);
     assert.equal(recoveredRecord?.images?.[0]?.storageKey, "image:std-recovered");
     void useCanvasStore;
+});
+
+test("P2 通用生命周期：onChannelsSync 在 provider 激活、更新与宿主删除渠道时准确下发该提供方活跃渠道列表", async (t) => {
+    const snapshots: string[][] = [];
+    const stdChannels = makeStandardChannels();
+    const initialOwned = createModelChannel({
+        id: "ch-sync-1",
+        name: "算力节点 A",
+        baseUrl: "http://127.0.0.1:8188",
+        providerId: "sync-life:provider",
+        providerConfig: { authMode: "none" },
+        groups: [],
+    });
+    const otherOwned = createModelChannel({
+        id: "ch-sync-other",
+        name: "其他插件节点",
+        baseUrl: "http://127.0.0.1:9001",
+        providerId: "other-plugin:provider",
+        groups: [],
+    });
+    await updateChannels([...stdChannels, initialOwned, otherOwned]);
+
+    const plugin = registerMockProvider("sync-life", "sync-life:provider", {
+        title: "生命周期测试引擎",
+        authMode: "managed",
+        listModels: () => [],
+        onChannelsSync: (owned) => {
+            snapshots.push(owned.map((c) => `${c.id}:${c.baseUrl}`));
+        },
+        Editor: () => null,
+    });
+    t.after(() => plugin.cleanup());
+
+    // 1. 激活瞬间立即收到已存在的自身渠道（不含标准渠道与其他插件渠道）
+    await plugin.activate();
+    assert.deepEqual(snapshots.at(-1), ["ch-sync-1:http://127.0.0.1:8188"]);
+
+    // 2. 更新渠道地址与新增第二个渠道时即时同步
+    const secondOwned = createModelChannel({
+        id: "ch-sync-2",
+        name: "算力节点 B",
+        baseUrl: "http://127.0.0.1:8189",
+        providerId: "sync-life:provider",
+        groups: [],
+    });
+    await updateChannels([...stdChannels, { ...initialOwned, baseUrl: "http://127.0.0.1:8190" }, secondOwned, otherOwned]);
+    assert.deepEqual(snapshots.at(-1), ["ch-sync-1:http://127.0.0.1:8190", "ch-sync-2:http://127.0.0.1:8189"]);
+
+    // 3. 宿主删除全部该 provider 渠道时收到空数组
+    await updateChannels([...stdChannels, otherOwned]);
+    assert.deepEqual(snapshots.at(-1), []);
 });

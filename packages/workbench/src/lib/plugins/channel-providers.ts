@@ -19,6 +19,34 @@ let revision = 0;
 const subscribers = new Set<() => void>();
 const providerUnsubs = new Map<ProviderEntry, () => void>();
 let registryUnsub: (() => void) | null = null;
+let currentHostChannels: readonly ModelChannel[] = [];
+const syncedProviders = new WeakSet<ProviderEntry>();
+
+function notifyProviderChannels(entry: ProviderEntry, allChannels: readonly ModelChannel[]) {
+    if (!entry.value.onChannelsSync || entry.signal.aborted) return;
+    const owned = allChannels.filter((channel) => channel.providerId === entry.id);
+    try {
+        entry.value.onChannelsSync(readonlySnapshot(owned));
+    } catch (error) {
+        console.error(`[plugins] ${entry.pluginId} ${entry.id} onChannelsSync failed`, error);
+    }
+}
+
+export function syncChannelProviderHosts(channels: readonly ModelChannel[]) {
+    currentHostChannels = channels;
+    for (const entry of listActiveChannelProviders()) {
+        syncedProviders.add(entry);
+        notifyProviderChannels(entry, currentHostChannels);
+    }
+}
+
+pluginRegistry.subscribe(channelProviders, workspaceBinding, () => {
+    for (const entry of listActiveChannelProviders()) {
+        if (syncedProviders.has(entry)) continue;
+        syncedProviders.add(entry);
+        notifyProviderChannels(entry, currentHostChannels);
+    }
+});
 
 function emit() {
     revision += 1;

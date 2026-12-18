@@ -60,6 +60,7 @@ export const channelProviders = point<PluginChannelProvider>("channel-providers"
     authMode: z.enum(["optional", "managed"]),
     listModels: callback,
     subscribe: callback.optional(),
+    onChannelsSync: callback.optional(),
     validateModel: callback.optional(),
     Editor: component,
     generateImages: callback.optional(),
