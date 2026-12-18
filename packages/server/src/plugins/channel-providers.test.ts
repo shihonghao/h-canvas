@@ -63,7 +63,7 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
     assert.equal(exposed[1].providerId, "demo-engine:provider");
     assert.deepEqual(exposed[1].providerConfig, expectedSafeConfig);
 
-    // B1 完整矩阵反例：全部 10 类敏感键名必须被 channelsSchema 与 saveChannels 拒绝，不得写入 FsStorage 私有记录
+    // B1 完整矩阵反例：敏感键名（含 authorizationHeader）与敏感字符串值必须被 channelsSchema 与 saveChannels 拒绝，不得写入 FsStorage 私有记录
     const sensitiveConfigs: Array<[string, Record<string, unknown>]> = [
         ["auth.token", { authMode: "bearer", auth: { token: "test-marker-auth-token" } }],
         ["apiKey", { apiKey: "test-marker-apikey" }],
@@ -75,6 +75,11 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
         ["accessToken", { accessToken: "test-marker-access-token-camel" }],
         ["headers[X-APIKey]", { headers: { "X-APIKey": "test-marker-x-apikey-header" } }],
         ["accesstoken", { accesstoken: "test-marker-accesstoken-flat" }],
+        ["authorizationHeader", { authMode: "bearer", authorizationHeader: "Bearer dummy-review-marker" }],
+        ["authorizationHeader-plain", { authMode: "bearer", authorizationHeader: "X-Custom-Header" }],
+        ["bearer-value-in-safe-key", { auth: { header: "Bearer dummy-review-marker" } }],
+        ["basic-value-in-safe-key", { headers: { "X-Custom": "Basic ZHVtbXk6cmV2aWV3" } }],
+        ["sk-value-in-array", { tags: ["local", "sk-dummyreview1234"] }],
     ];
     for (const [label, providerConfig] of sensitiveConfigs) {
         const leakyChannels: ModelChannel[] = [
@@ -91,11 +96,13 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
         await assert.rejects(() => saveChannels(storage, leakyChannels, `client-${label}`), { code: "STORAGE_INVALID" }, `saveChannels must reject ${label}`);
     }
 
-    // 确认私有磁盘仍只保留上次合法记录，未写入任何 test-marker
+    // 确认私有磁盘仍只保留上次合法记录，未写入任何 test-marker 或 dummy-review-marker
     const afterReject = await storage.read<ModelChannel[]>("privateChannels", "channels");
-    assert.equal(JSON.stringify(afterReject?.value ?? []).includes("test-marker"), false);
+    const afterRejectJson = JSON.stringify(afterReject?.value ?? []);
+    assert.equal(afterRejectJson.includes("test-marker"), false);
+    assert.equal(afterRejectJson.includes("dummy-review-marker"), false);
 
-    // 纵深防御：直接传入含全部 10 类脏标记的渠道时，publicChannels 必须全部剥离，同时完整保留合法公开配置（含未知/停用插件）
+    // 纵深防御：直接传入含敏感键名与敏感值的渠道时，publicChannels 必须全部剥离，同时完整保留合法公开配置（含未知/停用插件）
     const sanitized = publicChannels([
         {
             id: "ch-dirty",
@@ -106,6 +113,7 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
                 authMode: "bearer",
                 timeoutSec: 300,
                 tokenTimeoutSec: 90,
+                authorizationHeader: "Bearer dummy-review-marker",
                 auth: { header: "X-Auth", token: "test-marker-auth-token" },
                 apiKey: "test-marker-apikey",
                 x_api_key: "test-marker-x-api-key",
@@ -114,13 +122,16 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
                 access_token: "test-marker-access-token-snake",
                 ACCESS_TOKEN: "test-marker-access-token-upper",
                 accessToken: "test-marker-access-token-camel",
-                headers: { "X-APIKey": "test-marker-x-apikey-header", "X-Client": "canvas" },
+                headers: { "X-APIKey": "test-marker-x-apikey-header", "X-Client": "canvas", "X-Leak": "Bearer dummy-review-marker" },
                 accesstoken: "test-marker-accesstoken-flat",
+                tags: ["ok", "Bearer dummy-review-marker"],
             },
             groups: [],
         },
     ]);
-    assert.equal(JSON.stringify(sanitized).includes("test-marker"), false);
+    const sanitizedJson = JSON.stringify(sanitized);
+    assert.equal(sanitizedJson.includes("test-marker"), false);
+    assert.equal(sanitizedJson.includes("dummy-review-marker"), false);
     assert.deepEqual(sanitized[0].providerConfig, {
         authMode: "bearer",
         timeoutSec: 300,
@@ -128,5 +139,6 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
         auth: { header: "X-Auth" },
         nested: [{ label: "ok" }],
         headers: { "X-Client": "canvas" },
+        tags: ["ok"],
     });
 });

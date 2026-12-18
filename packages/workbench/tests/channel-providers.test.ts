@@ -353,6 +353,11 @@ test("B1 完整矩阵反例：providerConfig 拒绝 10 类敏感凭据并保留 
         ["accessToken", { accessToken: "test-marker-access-token-camel" }],
         ["headers[X-APIKey]", { headers: { "X-APIKey": "test-marker-x-apikey-header" } }],
         ["accesstoken", { accesstoken: "test-marker-accesstoken-flat" }],
+        ["authorizationHeader", { authMode: "bearer", authorizationHeader: "Bearer dummy-review-marker" }],
+        ["authorizationHeader-plain", { authMode: "bearer", authorizationHeader: "X-Custom-Auth" }],
+        ["bearer-value", { auth: { header: "Bearer dummy-review-marker" } }],
+        ["basic-value", { headers: { "X-Custom": "Basic ZHVtbXk6cmV2aWV3" } }],
+        ["sk-value", { tags: ["safe", "sk-dummyreview1234"] }],
     ];
 
     // 1. Schema 放行 authMode/timeoutSec/tokenTimeoutSec/auth.header，拒绝全部 10 类敏感凭据键
@@ -384,10 +389,12 @@ test("B1 完整矩阵反例：providerConfig 拒绝 10 类敏感凭据并保留 
             `updateChannels must reject ${label}`,
         );
     }
-    assert.equal(JSON.stringify(persistedChannels).includes("test-marker"), false);
+    const persistedJson = JSON.stringify(persistedChannels);
+    assert.equal(persistedJson.includes("test-marker"), false);
+    assert.equal(persistedJson.includes("dummy-review-marker"), false);
     assert.deepEqual(persistedChannels?.find((c) => c.id === "ch-clean-plugin")?.providerConfig, safeConfig);
 
-    // 3. 纵深防御：直接传入含全部 10 类脏字段的渠道，真实 exportAppConfig 生成的 Blob 不含任何敏感标记，同时完整保留 4 类合法配置
+    // 3. 纵深防御：直接传入含敏感键名与敏感值的渠道，真实 exportAppConfig 生成的 Blob 不含任何敏感标记，同时完整保留 4 类合法配置
     const dirtyStoreChannels = [
         ...std,
         {
@@ -396,6 +403,7 @@ test("B1 完整矩阵反例：providerConfig 拒绝 10 类敏感凭据并保留 
                 authMode: "bearer",
                 timeoutSec: 600,
                 tokenTimeoutSec: 90,
+                authorizationHeader: "Bearer dummy-review-marker",
                 auth: { header: "X-Auth", token: "test-marker-auth-token" },
                 apiKey: "test-marker-apikey",
                 x_api_key: "test-marker-x-api-key",
@@ -404,8 +412,9 @@ test("B1 完整矩阵反例：providerConfig 拒绝 10 类敏感凭据并保留 
                 access_token: "test-marker-access-token-snake",
                 ACCESS_TOKEN: "test-marker-access-token-upper",
                 accessToken: "test-marker-access-token-camel",
-                headers: { "X-APIKey": "test-marker-x-apikey-header", "X-Trace": "ok" },
+                headers: { "X-APIKey": "test-marker-x-apikey-header", "X-Trace": "ok", "X-Leak": "Bearer dummy-review-marker" },
                 accesstoken: "test-marker-accesstoken-flat",
+                tags: ["keep", "Bearer dummy-review-marker"],
             },
         },
     ];
@@ -416,6 +425,7 @@ test("B1 完整矩阵反例：providerConfig 拒绝 10 类敏感凭据并保留 
     assert.ok(savedExport?.blob);
     const exportedText = await savedExport.blob.text();
     assert.equal(exportedText.includes("test-marker"), false);
+    assert.equal(exportedText.includes("dummy-review-marker"), false);
     assert.match(exportedText, /"authMode": "bearer"/);
     assert.match(exportedText, /"timeoutSec": 600/);
     assert.match(exportedText, /"tokenTimeoutSec": 90/);
@@ -434,6 +444,7 @@ test("B1 完整矩阵反例：providerConfig 拒绝 10 类敏感凭据并保留 
         auth: { header: "X-Auth" },
         nested: [{ label: "keep" }],
         headers: { "X-Trace": "ok" },
+        tags: ["keep"],
     });
 
     // 5. importAppConfig 遇到手工篡改含敏感字段（含 headers["X-APIKey"] 与 accesstoken）的导入文件必须直接拒绝
@@ -1265,7 +1276,8 @@ test("G2 + S2：创作页浏览器插件不写虚假服务端 taskId，离页重
     const providerStarted = deferred<void>();
     const stdRecoveredDone = deferred<void>();
 
-    await memoryStorage.images.setItem("image:std-recovered", new Blob(["recovered-png-bytes"], { type: "image/png" }));
+    const validPngBytes = Buffer.from(PNG_DATA_URL.slice("data:image/png;base64,".length), "base64");
+    await memoryStorage.images.setItem("image:std-recovered", new Blob([validPngBytes], { type: "image/png" }));
 
     taskSpy.read = async () => { readCalls += 1; throw new ModelExecutionError("MODEL_TASK_MISSING"); };
     taskSpy.wait = async () => {
@@ -1313,7 +1325,7 @@ test("G2 + S2：创作页浏览器插件不写虚假服务端 taskId，离页重
             {
                 upsert: (log) => {
                     logs.set(log.id, log);
-                    if (log.id === "std-pending-log" && log.status === "success") stdRecoveredDone.resolve();
+                    if (log.id === "std-pending-log" && (log.status === "success" || log.status === "error")) stdRecoveredDone.resolve();
                 },
                 update: (id, fn) => { const cur = logs.get(id); if (cur) logs.set(id, fn(cur)); },
                 remove: (ids) => { for (const id of ids) logs.delete(id); },

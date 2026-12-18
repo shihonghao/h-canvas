@@ -74,52 +74,34 @@ export function modelConnectionFingerprint(token: string, channel: ModelChannel,
     return sha256(new TextEncoder().encode(JSON.stringify([token, channel.id, channel.baseUrl, group.id, group.apiKey])).buffer);
 }
 
-const SENSITIVE_EXACT_BLOCK = new Set(["authorization", "cookie", "secret"]);
-const NON_SENSITIVE_CONFIG_KEYS = new Set(["maxtokens", "mintokens"]);
-const NON_SENSITIVE_METADATA_SUFFIXES = new Set([
-    "mode", "type", "header", "headername", "timeout", "timeoutsec", "timeoutms",
-    "ttl", "ttlsec", "ttlms", "expiry", "expiresin", "limit", "count", "enabled", "label", "hint",
-]);
-const SENSITIVE_COMPACT_ROOTS = [
-    "apikey", "apitoken", "accesstoken", "refreshtoken", "idtoken", "authtoken",
-    "bearertoken", "sessiontoken", "clientsecret", "privatekey", "accesskey",
-    "secretkey", "sessionkey", "signingkey", "encryptionkey", "masterkey",
-    "passphrase", "passwd", "password", "authorization", "credential", "cookie",
+const STRICT_SENSITIVE_ROOTS = [
+    "authorization", "cookie", "secret", "password", "passwd", "passphrase",
+    "credential", "credentials", "apikey", "accesskey", "privatekey",
+    "secretkey", "sessionkey", "signingkey", "encryptionkey", "masterkey", "bearer",
 ];
-const SENSITIVE_WORDS = new Set([
-    ...SENSITIVE_COMPACT_ROOTS,
-    "credentials", "token", "secret", "bearer",
-]);
+const NON_SENSITIVE_TOKEN_KEYS = new Set(["maxtokens", "mintokens", "tokenlimit", "tokencount"]);
+const TOKEN_TIMING_KEY_RE = /^token(?:timeout|ttl)(?:sec|secs|seconds|ms|millis|min|minutes|hours|days)?$/;
+const SENSITIVE_VALUE_PATTERNS = [
+    /^\s*Bearer\s+\S+/i,
+    /^\s*Basic\s+\S+/i,
+    /(?:^|\s)(?:sk|ghp|gho)[-_][A-Za-z0-9_-]{8,}/,
+];
 
-function configKeyWords(key: string) {
-    return key
-        .replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
-        .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
-        .toLowerCase()
-        .split(/[^a-z0-9]+/)
-        .filter(Boolean);
-}
-
-/** 递归检测公开配置键名是否命中敏感凭据模式；放行 authMode/tokenTimeoutSec/auth.header 等公开元数据键。 */
+/** 递归检测公开配置键名是否命中敏感凭据模式；严格凭据词根绝不因 header 等后缀豁免。 */
 export function isSensitiveProviderConfigKey(key: string): boolean {
     const compact = key.toLowerCase().replace(/[^a-z0-9]/g, "");
     if (!compact) return false;
-    if (NON_SENSITIVE_CONFIG_KEYS.has(compact)) return false;
-    const words = configKeyWords(key);
-    if (!SENSITIVE_EXACT_BLOCK.has(compact) && words.length >= 2) {
-        const last1 = words[words.length - 1];
-        const last2 = words[words.length - 2] + last1;
-        if (NON_SENSITIVE_METADATA_SUFFIXES.has(last1) || NON_SENSITIVE_METADATA_SUFFIXES.has(last2)) {
-            return false;
-        }
-    }
-    if (SENSITIVE_WORDS.has(compact)) return true;
-    if (SENSITIVE_COMPACT_ROOTS.some((root) => compact.includes(root))) return true;
-    if (words.some((word) => SENSITIVE_WORDS.has(word))) return true;
-    for (let i = 0; i < words.length - 1; i++) {
-        if (SENSITIVE_WORDS.has(words[i] + words[i + 1])) return true;
+    if (STRICT_SENSITIVE_ROOTS.some((root) => compact.includes(root))) return true;
+    if (compact.includes("token")) {
+        if (NON_SENSITIVE_TOKEN_KEYS.has(compact) || TOKEN_TIMING_KEY_RE.test(compact)) return false;
+        return true;
     }
     return false;
+}
+
+/** 递归检测公开配置字符串值是否疑似完整凭据或鉴权头值。 */
+export function isSensitiveProviderConfigValue(value: unknown): boolean {
+    return typeof value === "string" && SENSITIVE_VALUE_PATTERNS.some((pattern) => pattern.test(value));
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -127,6 +109,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 export function hasSensitiveProviderConfig(value: unknown): boolean {
+    if (isSensitiveProviderConfigValue(value)) return true;
     if (Array.isArray(value)) return value.some(hasSensitiveProviderConfig);
     if (!isPlainObject(value)) return false;
     for (const [key, item] of Object.entries(value)) {
@@ -136,11 +119,15 @@ export function hasSensitiveProviderConfig(value: unknown): boolean {
 }
 
 function sanitizeProviderValue(value: unknown): unknown {
-    if (Array.isArray(value)) return value.map(sanitizeProviderValue);
+    if (Array.isArray(value)) {
+        return value
+            .filter((item) => !isSensitiveProviderConfigValue(item))
+            .map(sanitizeProviderValue);
+    }
     if (!isPlainObject(value)) return value;
     const next: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value)) {
-        if (isSensitiveProviderConfigKey(key)) continue;
+        if (isSensitiveProviderConfigKey(key) || isSensitiveProviderConfigValue(item)) continue;
         next[key] = sanitizeProviderValue(item);
     }
     return next;
