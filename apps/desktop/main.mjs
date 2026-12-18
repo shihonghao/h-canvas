@@ -20,7 +20,7 @@ app.on("will-quit", (event) => {
 
 function openWorkbench(origin) {
     window = new BrowserWindow({
-        title: "无限画布", width: 1280, height: 840, show: false,
+        title: "H-Canvas", width: 1280, height: 840, show: false,
         webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
     });
     const contents = window.webContents;

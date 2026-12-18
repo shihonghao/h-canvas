@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="packages/workbench/public/logo.svg" width="96" alt="infinite-canvas logo">
+  <img src="packages/workbench/public/logo.svg" width="96" alt="H-Canvas logo">
 </p>
 
-<h1 align="center">无限画布 (infinite-canvas)</h1>
+<h1 align="center">H-Canvas</h1>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-f97316?style=flat-square" alt="License"></a>
@@ -14,7 +14,7 @@
   <a href="apps/docs/content/docs/overview/quick-start.mdx">快速开始</a> · <a href="apps/docs/content/docs/overview/features.mdx">功能介绍</a> · <a href="apps/docs/content/docs/overview/render.mdx">Render 部署</a> · <a href="apps/docs/content/docs/overview/docker.mdx">Docker 部署</a> · <a href="apps/docs/content/docs/canvas/canvas-node-manual.mdx">画布节点操作手册</a> · <a href="apps/docs/content/docs/canvas/canvas-shortcuts.mdx">画布快捷键</a> · <a href="SECURITY.md">漏洞提交</a> · <a href="apps/docs/content/docs/progress/todo.mdx">待办事项</a> · <a href="apps/cli/README.md">CLI 本地版</a> · <a href="agent-plugins/infinite-canvas">Codex / ZCode 插件</a>
 </p>
 
-无限画布是一款面向图片创作的开源工作台。它把画布编排、AI 图片生成、参考图编辑、对话助手、提示词库和素材沉淀放在同一个界面里，适合用来探索视觉方案并连续迭代图片结果。
+H-Canvas 是一款面向 AI 创作的开源无限画布工作台。它把画布编排、AI 图片生成、参考图编辑、对话助手、提示词库和素材沉淀放在同一个界面里，适合用来探索视觉方案并连续迭代图片结果。
 
 > [!CAUTION]
 > 项目目前处于开发阶段，不保证历史数据兼容，本地存储格式可能随版本直接调整。
@@ -32,13 +32,13 @@
 
 完整功能说明见 [功能介绍](apps/docs/content/docs/overview/features.mdx)。
 
-## 配套插件与桥接（Infinite Canvas 集合）
+## 配套插件与桥接（H-Canvas 集合）
 
 | 仓库 | 说明 |
 | --- | --- |
-| [shihonghao/infinite-canvas](https://github.com/shihonghao/infinite-canvas) | 画布本体 |
-| [shihonghao/infinite-canvas-comfyui-bridge](https://github.com/shihonghao/infinite-canvas-comfyui-bridge) | ComfyUI 渠道独立插件 |
-| [shihonghao/infinite-canvas-muse-bridge](https://github.com/shihonghao/infinite-canvas-muse-bridge) | 远端白名单代理与 Flow 伴侣 |
+| [shihonghao/h-canvas](https://github.com/shihonghao/h-canvas) | 画布本体 |
+| [shihonghao/h-canvas-comfyui](https://github.com/shihonghao/h-canvas-comfyui) | ComfyUI 渠道独立插件 |
+| [shihonghao/h-canvas-muse-bridge](https://github.com/shihonghao/h-canvas-muse-bridge) | 远端白名单代理与 Flow 伴侣 |
 
 ## 快速开始
 
@@ -55,8 +55,8 @@
 需要 Node.js 22 或更高版本以及 pnpm：
 
 ```bash
-git clone https://github.com/shihonghao/infinite-canvas.git
-cd infinite-canvas
+git clone https://github.com/shihonghao/h-canvas.git
+cd h-canvas
 pnpm install --frozen-lockfile
 pnpm dev --open
 ```
@@ -84,8 +84,8 @@ pnpm build:desktop
 ### Docker 运行（纯 Web 版）
 
 ```bash
-git clone https://github.com/shihonghao/infinite-canvas.git
-cd infinite-canvas
+git clone https://github.com/shihonghao/h-canvas.git
+cd h-canvas
 docker compose up -d
 ```
 
