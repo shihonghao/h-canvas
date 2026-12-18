@@ -60,7 +60,7 @@ export const defaultConfig: AiConfig = {
     channelMode: "local",
     baseUrl: OPENAI_BASE_URL,
     apiKey: "",
-    channels: [{ id: "default", name: "默认渠道", baseUrl: "", groups: [] }],
+    channels: [{ id: "default", name: "默认渠道", baseUrl: "", groups: [{ id: "default", name: "默认分组", apiKey: "", hasApiKey: false, models: [] }] }],
     model: "",
     imageModel: "",
     videoModel: "",
