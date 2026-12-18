@@ -312,10 +312,18 @@ test("回归：既有 OpenAI 与 Gemini 标准渠道创建、校验、模型列�
 
     const call = resolveModelRequestConfig(config, encodeGroupModel("grp-openai", "gpt-image-1"));
     assert.equal(call.groupId, "grp-openai");
+    assert.equal(call.baseUrl, "https://api.openai.com");
+    assert.equal(call.scriptId, "openai-image");
     assert.equal(call.model, "gpt-image-1");
     assert.equal(call.apiKey, "sk-test-openai");
     assert.equal(call.providerId, undefined);
     assert.equal(call.channelId, undefined);
+
+    // S2：非法结构校验（空 providerId、数组 providerConfig、函数与 NaN 必须被拒绝）
+    assert.equal(channelsSchema.safeParse([{ id: "bad-1", name: "n", baseUrl: "", providerId: "", groups: [] }]).success, false);
+    assert.equal(providerConfigSchema.safeParse(["bad-array"]).success, false);
+    assert.equal(providerConfigSchema.safeParse({ fn: () => "bad" }).success, false);
+    assert.equal(providerConfigSchema.safeParse({ n: Number.NaN }).success, false);
 
     const pluginChannel = createModelChannel({
         id: "ch-plugin-roundtrip",
@@ -332,37 +340,74 @@ test("回归：既有 OpenAI 与 Gemini 标准渠道创建、校验、模型列�
     assert.deepEqual(saved[2].providerConfig, { authMode: "none", timeoutSec: 600, tags: ["local", "gpu"] });
 });
 
-test("B1 反例：providerConfig 拒绝嵌套敏感凭据写入 Web 存储、导入与真实 exportAppConfig -> importAppConfig 往返", async () => {
-    // 1. Schema 拒绝嵌套 token/apiKey/secret/password 等键，放行 authMode/authType 等非敏感键
-    assert.equal(providerConfigSchema.safeParse({ authMode: "bearer", authType: "header", timeoutSec: 600 }).success, true);
-    assert.equal(providerConfigSchema.safeParse({ auth: { token: "test-marker-nested" } }).success, false);
-    assert.equal(providerConfigSchema.safeParse({ apiKey: "test-marker-key" }).success, false);
-    assert.equal(providerConfigSchema.safeParse({ x_api_key: "test-marker-xkey" }).success, false);
-    assert.equal(providerConfigSchema.safeParse({ nested: [{ clientSecret: "test-marker-secret" }] }).success, false);
-    assert.equal(providerConfigSchema.safeParse({ password: "test-marker-pwd" }).success, false);
-    assert.equal(channelsSchema.safeParse([{ id: "c", name: "n", baseUrl: "", providerId: "p:1", providerConfig: { auth: { token: "test-marker" } }, groups: [] }]).success, false);
+test("B1 完整矩阵反例：providerConfig 拒绝 10 类敏感凭据并保留 4 类非敏感配置（Schema / Web 存储 / 直接导出 / 导入往返）", async () => {
+    const safeConfig = { authMode: "bearer", timeoutSec: 600, tokenTimeoutSec: 90, auth: { header: "X-Auth" } };
+    const sensitiveMatrix: Array<[string, Record<string, unknown>]> = [
+        ["auth.token", { auth: { token: "test-marker-auth-token" } }],
+        ["apiKey", { apiKey: "test-marker-apikey" }],
+        ["x_api_key", { x_api_key: "test-marker-x-api-key" }],
+        ["password", { password: "test-marker-password" }],
+        ["nested[0].clientSecret", { nested: [{ clientSecret: "test-marker-client-secret" }] }],
+        ["access_token", { access_token: "test-marker-access-token-snake" }],
+        ["ACCESS_TOKEN", { ACCESS_TOKEN: "test-marker-access-token-upper" }],
+        ["accessToken", { accessToken: "test-marker-access-token-camel" }],
+        ["headers[X-APIKey]", { headers: { "X-APIKey": "test-marker-x-apikey-header" } }],
+        ["accesstoken", { accesstoken: "test-marker-accesstoken-flat" }],
+    ];
 
-    // 2. updateChannels 拒绝写入含敏感键的 providerConfig，且不污染存储
+    // 1. Schema 放行 authMode/timeoutSec/tokenTimeoutSec/auth.header，拒绝全部 10 类敏感凭据键
+    assert.equal(providerConfigSchema.safeParse(safeConfig).success, true);
+    for (const [label, badConfig] of sensitiveMatrix) {
+        assert.equal(providerConfigSchema.safeParse(badConfig).success, false, `providerConfigSchema must reject ${label}`);
+        assert.equal(
+            channelsSchema.safeParse([{ id: `c-${label}`, name: "n", baseUrl: "", providerId: "p:1", providerConfig: badConfig, groups: [] }]).success,
+            false,
+            `channelsSchema must reject ${label}`,
+        );
+    }
+
+    // 2. updateChannels 拒绝写入全部 10 类敏感键，且不污染 Web 存储，合法配置正常保存
     const std = makeStandardChannels();
     const cleanPlugin = createModelChannel({
         id: "ch-clean-plugin",
         name: "停用插件渠道",
         baseUrl: "http://127.0.0.1:8188",
         providerId: "disabled-plugin:provider",
-        providerConfig: { authMode: "bearer", timeoutSec: 600 },
+        providerConfig: safeConfig,
         groups: [],
     });
     await updateChannels([...std, cleanPlugin]);
-    await assert.rejects(
-        () => updateChannels([...std, { ...cleanPlugin, providerConfig: { authMode: "bearer", auth: { token: "test-marker-store" } } }]),
-        { code: "STORAGE_INVALID" },
-    );
-    assert.equal(JSON.stringify(persistedChannels).includes("test-marker-store"), false);
+    for (const [label, badConfig] of sensitiveMatrix) {
+        await assert.rejects(
+            () => updateChannels([...std, { ...cleanPlugin, providerConfig: { ...safeConfig, ...badConfig } }]),
+            { code: "STORAGE_INVALID" },
+            `updateChannels must reject ${label}`,
+        );
+    }
+    assert.equal(JSON.stringify(persistedChannels).includes("test-marker"), false);
+    assert.deepEqual(persistedChannels?.find((c) => c.id === "ch-clean-plugin")?.providerConfig, safeConfig);
 
-    // 3. 纵深防御：即便内存中有历史脏字段，真实 exportAppConfig 生成的 Blob 也不含敏感标记，同时完整保留合法公开配置（含停用插件）
+    // 3. 纵深防御：直接传入含全部 10 类脏字段的渠道，真实 exportAppConfig 生成的 Blob 不含任何敏感标记，同时完整保留 4 类合法配置
     const dirtyStoreChannels = [
         ...std,
-        { ...cleanPlugin, providerConfig: { authMode: "bearer", timeoutSec: 600, auth: { token: "test-marker-dirty-export", header: "X-Auth" } } },
+        {
+            ...cleanPlugin,
+            providerConfig: {
+                authMode: "bearer",
+                timeoutSec: 600,
+                tokenTimeoutSec: 90,
+                auth: { header: "X-Auth", token: "test-marker-auth-token" },
+                apiKey: "test-marker-apikey",
+                x_api_key: "test-marker-x-api-key",
+                password: "test-marker-password",
+                nested: [{ clientSecret: "test-marker-client-secret", label: "keep" }],
+                access_token: "test-marker-access-token-snake",
+                ACCESS_TOKEN: "test-marker-access-token-upper",
+                accessToken: "test-marker-access-token-camel",
+                headers: { "X-APIKey": "test-marker-x-apikey-header", "X-Trace": "ok" },
+                accesstoken: "test-marker-accesstoken-flat",
+            },
+        },
     ];
     useConfigStore.setState({ config: makeConfig(dirtyStoreChannels) });
     (globalThis as Record<string, unknown>).__lastSavedBlob = undefined;
@@ -370,9 +415,11 @@ test("B1 反例：providerConfig 拒绝嵌套敏感凭据写入 Web 存储、导
     const savedExport = (globalThis as Record<string, unknown>).__lastSavedBlob as { blob: Blob; name: string } | undefined;
     assert.ok(savedExport?.blob);
     const exportedText = await savedExport.blob.text();
-    assert.equal(exportedText.includes("test-marker-dirty-export"), false);
+    assert.equal(exportedText.includes("test-marker"), false);
     assert.match(exportedText, /"authMode": "bearer"/);
     assert.match(exportedText, /"timeoutSec": 600/);
+    assert.match(exportedText, /"tokenTimeoutSec": 90/);
+    assert.match(exportedText, /"header": "X-Auth"/);
 
     // 4. 真实导出产物再喂给 importAppConfig 完整往返（保留标准渠道与停用插件渠道的合法 providerConfig）
     const roundtripFile = new File([exportedText], savedExport.name, { type: "application/json" });
@@ -380,15 +427,25 @@ test("B1 反例：providerConfig 拒绝嵌套敏感凭据写入 Web 存储、导
     const imported = useConfigStore.getState().config.channels;
     const importedPlugin = imported.find((c) => c.id === "ch-clean-plugin");
     assert.equal(importedPlugin?.providerId, "disabled-plugin:provider");
-    assert.deepEqual(importedPlugin?.providerConfig, { authMode: "bearer", timeoutSec: 600, auth: { header: "X-Auth" } });
+    assert.deepEqual(importedPlugin?.providerConfig, {
+        authMode: "bearer",
+        timeoutSec: 600,
+        tokenTimeoutSec: 90,
+        auth: { header: "X-Auth" },
+        nested: [{ label: "keep" }],
+        headers: { "X-Trace": "ok" },
+    });
 
-    // 5. importAppConfig 遇到手工篡改含敏感字段的导入文件必须直接拒绝
-    const tampered = JSON.parse(exportedText);
-    tampered.config.channels[2].providerConfig = { authMode: "bearer", apiKey: "test-marker-tampered" };
-    await assert.rejects(
-        () => importAppConfig(new File([JSON.stringify(tampered)], "tampered.json", { type: "application/json" })),
-        /配置文件格式不正确/,
-    );
+    // 5. importAppConfig 遇到手工篡改含敏感字段（含 headers["X-APIKey"] 与 accesstoken）的导入文件必须直接拒绝
+    for (const [label, badConfig] of sensitiveMatrix) {
+        const tampered = JSON.parse(exportedText);
+        tampered.config.channels[2].providerConfig = { ...safeConfig, ...badConfig };
+        await assert.rejects(
+            () => importAppConfig(new File([JSON.stringify(tampered)], `tampered-${label}.json`, { type: "application/json" })),
+            /配置文件格式不正确/,
+            `importAppConfig must reject ${label}`,
+        );
+    }
 });
 
 test("G1 完整闭环：authMode 仅保留 optional/managed，验证 managed 新建 -> 缺内存凭据阻断 -> 填入通过 -> 停用失效且令牌不入 providerConfig", async (t) => {
@@ -618,7 +675,8 @@ test("痛点 4（执行层）+ G4 + G5：双适配器 storageKey 读取、HTTP/B
     let capturedOnProgress: ((p: ChannelExecutionProgress) => void) | undefined;
     let lastImages: string[] = [];
     let hang = false;
-    let httpAbortSeen = false;
+    let abortSeen = false;
+    let hangStarted = deferred<void>();
 
     const plugin = registerMockProvider("exec-g45", "exec-g45:provider", {
         title: "双端执行引擎",
@@ -630,8 +688,9 @@ test("痛点 4（执行层）+ G4 + G5：双适配器 storageKey 读取、HTTP/B
             capturedOnProgress = input.onProgress;
             input.onProgress?.({ phase: "running", label: "采样中", percent: 50 });
             if (hang) {
+                hangStarted.resolve();
                 await new Promise<void>((_, reject) => {
-                    const abort = () => { httpAbortSeen = true; reject(new DOMException("Aborted", "AbortError")); };
+                    const abort = () => { abortSeen = true; reject(new DOMException("Aborted", "AbortError")); };
                     if (input.signal?.aborted) abort();
                     else input.signal?.addEventListener("abort", abort, { once: true });
                 });
@@ -659,6 +718,18 @@ test("痛点 4（执行层）+ G4 + G5：双适配器 storageKey 读取、HTTP/B
     capturedOnProgress?.({ phase: "running", label: "迟到回调", percent: 73 });
     assert.equal(receivedProgress.length, 1);
 
+    // S2：Browser 适配器中途取消直测（使用确定性开始信号替代固定 setTimeout）
+    hang = true;
+    abortSeen = false;
+    hangStarted = deferred<void>();
+    const acBrowser = new AbortController();
+    const pendingBrowser = browserAdapter.generateImages({ call, prompt: "hang-browser", images: [], options: { count: 1 } }, { signal: acBrowser.signal });
+    await hangStarted.promise;
+    acBrowser.abort(new DOMException("task-stop", "AbortError"));
+    await assert.rejects(pendingBrowser);
+    assert.equal(abortSeen, true);
+    hang = false;
+
     // HTTP (CLI/Desktop) 适配器同样解析 storageKey 并支持 AbortSignal 取消
     const httpAdapter = createHttpModels();
     const res2 = await httpAdapter.generateImages({ call, prompt: "p2", images: [{ storageKey: "image:ref-stored" }], options: { count: 1 } });
@@ -666,12 +737,14 @@ test("痛点 4（执行层）+ G4 + G5：双适配器 storageKey 读取、HTTP/B
     assert.match(lastImages[0], /^data:image\/png;base64,/);
 
     hang = true;
-    httpAbortSeen = false;
+    abortSeen = false;
+    hangStarted = deferred<void>();
     const acHttp = new AbortController();
     const pendingHttp = httpAdapter.generateImages({ call, prompt: "hang", images: [], options: { count: 1 } }, { signal: acHttp.signal });
-    setTimeout(() => acHttp.abort(new DOMException("task-stop", "AbortError")), 10);
+    await hangStarted.promise;
+    acHttp.abort(new DOMException("task-stop", "AbortError"));
     await assert.rejects(pendingHttp);
-    assert.equal(httpAbortSeen, true);
+    assert.equal(abortSeen, true);
     hang = false;
 
     // G4：批量多槽进度严格隔离（只给 A 写 73%，B 必须返回 undefined 并展示「生成中」，A 先完成不干扰 B）
@@ -753,12 +826,14 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
 
     let activeHandler: (input: Parameters<NonNullable<PluginChannelProvider["generateImages"]>>[0]) => Promise<string[]> = async () => [PNG_DATA_URL];
     let lastProviderSignal: AbortSignal | undefined;
+    let providerCallCount = 0;
     const makePlugin = () => registerMockProvider("canvas-flow", "canvas-flow:provider", {
         title: "画布引擎",
         authMode: "managed",
         listModels: () => [{ id: "wf-main", label: "画布主工作流", capability: "image", groupLabel: "图生图" }],
         Editor: () => null,
         generateImages: async (input) => {
+            providerCallCount += 1;
             lastProviderSignal = input.signal;
             return activeHandler(input);
         },
@@ -868,17 +943,21 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
     assert.equal(angleOut.metadata?.tasks, undefined);
     assert.equal(snapAngle.nodes.find((n) => n.id === "src-img")?.metadata?.storageKey, "image:orig-canvas");
 
-    // B2 角度编辑取消有效：中止信号透传到插件并收口节点
+    // B2 角度编辑取消有效：中止信号透传到插件并收口节点（使用确定性开始信号）
     let angleAbortSeen = false;
-    activeHandler = async (input) => new Promise<string[]>((_, reject) => {
-        input.signal?.addEventListener("abort", () => { angleAbortSeen = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
-    });
+    const angleStarted = deferred<void>();
+    activeHandler = async (input) => {
+        angleStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => { angleAbortSeen = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+        });
+    };
     const angleCancelAc = new AbortController();
     const angleCancelErr = hostActions.nodeGenerateImageAngle({
         nodeId: "src-img",
         params: { horizontalAngle: -45, pitchAngle: 10, cameraDistance: 1.0, wideAngle: false },
     }, angleCancelAc.signal).then(() => { throw new Error("expected cancel"); }, (e) => e);
-    await new Promise((r) => setTimeout(r, 20));
+    await angleStarted.promise;
     angleCancelAc.abort(new DOMException("task-stop", "AbortError"));
     assert.ok(await angleCancelErr);
     assert.equal(angleAbortSeen, true);
@@ -904,17 +983,19 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
     );
 
     // --- 场景 4（G3 + B3 用户点击停止）：从新聚焦输出节点调用 nodeStop 取消远端任务并收口 ---
+    const stopStarted = deferred<void>();
     const stopGate = deferred<string[]>();
     let stopAborted = false;
     activeHandler = async (input) => {
         input.onProgress?.({ phase: "queued", label: "排队中" });
+        stopStarted.resolve();
         return new Promise<string[]>((resolve, reject) => {
             input.signal?.addEventListener("abort", () => { stopAborted = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
             void stopGate.promise.then(resolve, reject);
         });
     };
     const genStopErr = captureRejection(executeCommand(points.nodeGenerate, { nodeId: "src-img", mode: "image", prompt: "可停止任务" }, { scope: runScope(), session }));
-    await new Promise((r) => setTimeout(r, 20));
+    await stopStarted.promise;
     const stopTargetId = dialogNodeId!;
     assert.notEqual(stopTargetId, "src-img");
     await act(async () => {
@@ -926,11 +1007,15 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
     assert.notEqual(stoppedNode.metadata?.status, "loading");
 
     // --- 场景 5（B3 单图生成中停用插件）：输出节点退出 loading 收口为可重试错误态 ---
-    activeHandler = async (input) => new Promise<string[]>((_, reject) => {
-        input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
-    });
+    const disableStarted = deferred<void>();
+    activeHandler = async (input) => {
+        disableStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+    };
     const genDisableErr = captureRejection(executeCommand(points.nodeGenerate, { nodeId: "src-img", mode: "image", prompt: "停用测试" }, { scope: runScope(), session }));
-    await new Promise((r) => setTimeout(r, 20));
+    await disableStarted.promise;
     const disableTargetId = dialogNodeId!;
     await plugin.cleanup();
     assert.ok(await genDisableErr);
@@ -944,8 +1029,15 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
     await plugin.activate();
 
     // --- 场景 6（B3 重试中停用插件）：nodeRetry 中停用插件不卡 loading ---
+    const retryDisableStarted = deferred<void>();
+    activeHandler = async (input) => {
+        retryDisableStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+    };
     const retryErr = captureRejection(executeCommand(points.nodeRetry, { nodeId: disableTargetId }, { scope: runScope(), session }));
-    await new Promise((r) => setTimeout(r, 20));
+    await retryDisableStarted.promise;
     await plugin.cleanup();
     assert.ok(await retryErr);
     const retriedOut = session.getSnapshot().nodes.find((n) => n.id === disableTargetId)!;
@@ -955,12 +1047,52 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
     plugin = makePlugin();
     await plugin.activate();
 
+    // --- 场景 6b（B3#3 + N1 回归）：单图失败后无 slotId 调用 nodeRetry -> 执行中 ImageContent 真实渲染 61% -> 完成后清进度且唯一槽与 primaryImageId 一致 ---
+    const origSingleSlotId = retriedOut.metadata?.images?.[0]?.id;
+    assert.ok(origSingleSlotId, "failed single-image node should have one unique slot");
+    assert.equal(retriedOut.metadata?.images?.length, 1);
+    const retryProgressReady = deferred<void>();
+    const retryResolveGate = deferred<string[]>();
+    activeHandler = async (input) => {
+        input.onProgress?.({ phase: "running", label: "KSampler 12/20", percent: 61 });
+        retryProgressReady.resolve();
+        return retryResolveGate.promise;
+    };
+    const retrySuccessPromise = executeCommand(points.nodeRetry, { nodeId: disableTargetId }, { scope: runScope(), session });
+    await retryProgressReady.promise;
+    const retryingNode = session.getSnapshot().nodes.find((n) => n.id === disableTargetId)!;
+    assert.equal(retryingNode.metadata?.status, "loading");
+    assert.equal(retryingNode.metadata?.images?.[0]?.status, "loading");
+    assert.deepEqual(getNodeGenerationProgress(disableTargetId, origSingleSlotId), { phase: "running", label: "KSampler 12/20", percent: 61 });
+    const retryProgressCtx = {
+        node: retryingNode,
+        theme: canvasThemes.light,
+        expanded: false,
+        scope: runScope(),
+        getNode: () => retryingNode,
+        commands: { execute: async () => undefined, canExecute: () => false },
+        setExpanded: () => {},
+    } as unknown as CanvasNodeContext;
+    const retryLoadingHtml = renderToString(React.createElement(ImageContent, { ctx: retryProgressCtx }));
+    assert.match(retryLoadingHtml, /KSampler 12\/20 · 61%/, "single-image retry must render live 61% progress");
+    retryResolveGate.resolve([PNG_DATA_URL]);
+    await retrySuccessPromise;
+    assert.equal(getNodeGenerationProgress(disableTargetId, origSingleSlotId), undefined);
+    assert.equal(getNodeGenerationProgress(disableTargetId), undefined);
+    const singleRetriedOk = session.getSnapshot().nodes.find((n) => n.id === disableTargetId)!;
+    assert.equal(singleRetriedOk.metadata?.status, "success");
+    assert.equal(singleRetriedOk.metadata?.images?.length, 1);
+    assert.equal(singleRetriedOk.metadata?.images?.[0]?.id, origSingleSlotId);
+    assert.equal(singleRetriedOk.metadata?.images?.[0]?.status, "success");
+    assert.equal(singleRetriedOk.metadata?.primaryImageId, origSingleSlotId);
+
     // --- 场景 7（B3 批量 2 槽部分成功 + 停用插件）：保留槽 1 图片，槽 2 收口为可重试 error，节点为 success ---
     await act(async () => {
         useConfigStore.setState((state) => ({ config: { ...state.config, canvasImageCount: "2", count: "2" } }));
     });
     let slotCallIndex = 0;
     const secondSlotStarted = deferred<void>();
+    const firstSlotApplied = deferred<void>();
     activeHandler = async (input) => {
         const idx = ++slotCallIndex;
         if (idx === 1) return [PNG_DATA_URL];
@@ -969,10 +1101,18 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
             input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
         });
     };
+    let batchTargetId = "";
+    const unsubBatch = session.subscribe(() => {
+        if (!batchTargetId) return;
+        const current = session.getSnapshot().nodes.find((n) => n.id === batchTargetId);
+        if (current?.metadata?.images?.some((img) => img.status === "success")) firstSlotApplied.resolve();
+    });
     const batchDisablePromise = executeCommand(points.nodeGenerate, { nodeId: "src-img", mode: "image", prompt: "批量停用" }, { scope: runScope(), session });
     await secondSlotStarted.promise;
-    await new Promise((r) => setTimeout(r, 30));
-    const batchTargetId = dialogNodeId!;
+    batchTargetId = dialogNodeId!;
+    if (session.getSnapshot().nodes.find((n) => n.id === batchTargetId)?.metadata?.images?.some((img) => img.status === "success")) firstSlotApplied.resolve();
+    await firstSlotApplied.promise;
+    unsubBatch();
     await plugin.cleanup();
     await batchDisablePromise; // 槽 1 已成功，批量返回并收口槽 2
     const batchAfter = session.getSnapshot().nodes.find((n) => n.id === batchTargetId)!;
@@ -998,11 +1138,15 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
         metadata: { storageKey: "image:orig-canvas", status: "success", model: provModel },
     };
     session.transact([{ type: "add_node", node: tempSrc }], { source: { kind: "ui" } });
-    activeHandler = async (input) => new Promise<string[]>((_, reject) => {
-        input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
-    });
+    const delSrcStarted = deferred<void>();
+    activeHandler = async (input) => {
+        delSrcStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+    };
     const delSrcErr = captureRejection(executeCommand(points.nodeGenerate, { nodeId: "temp-src", mode: "image", prompt: "删源测试" }, { scope: runScope(), session }));
-    await new Promise((r) => setTimeout(r, 20));
+    await delSrcStarted.promise;
     const delSrcOutId = dialogNodeId!;
     session.transact([{ type: "delete_node", ids: ["temp-src"] }], { source: { kind: "ui" } });
     assert.ok(await delSrcErr);
@@ -1011,32 +1155,130 @@ test("B2 + B3 + G3 + G6 真实画布命令与事务测试（CLI/Desktop createHt
     assert.equal(delSrcOut.metadata?.status, "error");
     assert.match(delSrcOut.metadata?.errorDetails ?? "", /源节点已删除/);
 
-    // --- 场景 9（B3 删输出目标节点 + undo）：绝不复活已删除目标节点，undo 不回写已撤销文档 ---
+    // --- 场景 9（B3 删输出目标节点）：绝不复活已删除目标节点 ---
+    const delTargetStarted = deferred<void>();
+    activeHandler = async (input) => {
+        delTargetStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+    };
     const delTargetErr = captureRejection(executeCommand(points.nodeGenerate, { nodeId: "src-img", mode: "image", prompt: "删目标测试" }, { scope: runScope(), session }));
-    await new Promise((r) => setTimeout(r, 20));
+    await delTargetStarted.promise;
     const delTargetId = dialogNodeId!;
     session.transact([{ type: "delete_node", ids: [delTargetId] }], { source: { kind: "ui" } });
     assert.ok(await delTargetErr);
     assert.equal(session.getSnapshot().nodes.some((n) => n.id === delTargetId), false, "deleted output target must not be resurrected");
 
-    // 场景 10（B3 undo）：执行中 undo 绝不回写已撤销文档
-    const undoErr = captureRejection(executeCommand(points.nodeGenerate, { nodeId: "src-img", mode: "image", prompt: "撤销测试" }, { scope: runScope(), session }));
-    await new Promise((r) => setTimeout(r, 20));
-    const undoTargetId = dialogNodeId!;
+    // --- 场景 10（B3 根因 1）：生成中途添加无关节点并撤销该无关节点 -> 无关节点消失，输出节点保持运行并正常完成 ---
+    const unrelatedStarted = deferred<void>();
+    const unrelatedGate = deferred<string[]>();
+    activeHandler = async (input) => {
+        unrelatedStarted.resolve();
+        return new Promise<string[]>((resolve, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+            void unrelatedGate.promise.then(resolve, reject);
+        });
+    };
+    const unrelatedGenPromise = executeCommand(points.nodeGenerate, { nodeId: "src-img", mode: "image", prompt: "无关撤销保留运行" }, { scope: runScope(), session });
+    await unrelatedStarted.promise;
+    const unrelatedOutId = dialogNodeId!;
+    const unrelatedNote: CanvasNodeData = {
+        id: "unrelated-node",
+        type: CanvasNodeType.Text,
+        title: "无关文本",
+        position: { x: 800, y: 800 },
+        width: 200,
+        height: 120,
+        metadata: { content: "临时备注" },
+    };
+    session.transact([{ type: "add_node", node: unrelatedNote }], { source: { kind: "ui" } });
+    assert.equal(session.getSnapshot().nodes.some((n) => n.id === "unrelated-node"), true);
     session.undo({ kind: "ui" });
+    assert.equal(session.getSnapshot().nodes.some((n) => n.id === "unrelated-node"), false, "unrelated node should be undone");
+    assert.equal(lastProviderSignal?.aborted, false, "unrelated undo must NOT abort active generation");
+    assert.equal(session.getSnapshot().nodes.find((n) => n.id === unrelatedOutId)?.metadata?.status, "loading");
+    unrelatedGate.resolve([PNG_DATA_URL]);
+    await unrelatedGenPromise;
+    const unrelatedOutAfter = session.getSnapshot().nodes.find((n) => n.id === unrelatedOutId)!;
+    assert.equal(unrelatedOutAfter.metadata?.status, "success");
+    assert.ok(unrelatedOutAfter.metadata?.storageKey);
+    assert.equal(unrelatedOutAfter.metadata?.images?.[0]?.status, "success");
+
+    // --- 场景 11（B3 根因 2）：直接撤销输出节点创建 -> 请求中止无复活 -> 再 redo 恢复并自动收口孤立 loading，不自动重发且不破坏撤销/重做栈 ---
+    const undoRedoStarted = deferred<void>();
+    activeHandler = async (input) => {
+        undoRedoStarted.resolve();
+        return new Promise<string[]>((_, reject) => {
+            input.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), { once: true });
+        });
+    };
+    const undoErr = captureRejection(executeCommand(points.nodeGenerate, { nodeId: "src-img", mode: "image", prompt: "撤销重做孤立收口" }, { scope: runScope(), session }));
+    await undoRedoStarted.promise;
+    const undoTargetId = dialogNodeId!;
+    // 追加一步后续文档操作，以便验证 redo 到中间步骤时 future 栈同样完整保留
+    const afterNote: CanvasNodeData = {
+        id: "after-undo-note",
+        type: CanvasNodeType.Text,
+        title: "后续节点",
+        position: { x: 900, y: 100 },
+        width: 180,
+        height: 100,
+        metadata: { content: "后续步骤" },
+    };
+    session.transact([{ type: "add_node", node: afterNote }], { source: { kind: "ui" } });
+    session.undo({ kind: "ui" }); // 撤销 afterNote（不杀运行中生成）
+    assert.equal(lastProviderSignal?.aborted, false);
+    session.undo({ kind: "ui" }); // 直接撤销 undoTargetId 创建
     assert.ok(await undoErr);
-    assert.equal(session.getSnapshot().nodes.some((n) => n.id === undoTargetId), false, "undone node must not be rewritten");
+    assert.equal(session.getSnapshot().nodes.some((n) => n.id === undoTargetId), false, "undone node must not be resurrected");
     assert.ok(lastProviderSignal?.aborted);
+    const callsBeforeRedo = providerCallCount;
+    const snapBeforeRedo = session.getSnapshot();
+    assert.equal(snapBeforeRedo.canRedo, true);
+
+    // 第一次 redo：恢复 undoTargetId，孤立 loading 自动收口为可重试 error，且保留后续 future（canRedo 仍为 true！）
+    session.redo({ kind: "ui" });
+    const snapAfterRedo1 = session.getSnapshot();
+    const redoneNode = snapAfterRedo1.nodes.find((n) => n.id === undoTargetId)!;
+    assert.ok(redoneNode, "redo must restore output node");
+    assert.equal(redoneNode.metadata?.status, "error");
+    assert.match(redoneNode.metadata?.errorDetails ?? "", /生成已中断/);
+    assert.equal(redoneNode.metadata?.images?.[0]?.status, "error");
+    assert.equal(providerCallCount, callsBeforeRedo, "redo must NOT auto-resubmit provider job");
+    assert.equal(snapAfterRedo1.canUndo, true, "undo stack must remain intact after orphan normalization");
+    assert.equal(snapAfterRedo1.canRedo, true, "redo stack (future) must remain intact after orphan normalization");
+
+    // 第二次 redo 仍可正常恢复 afterNote，且 doc2 中遗留的孤立 loading 同样被规范化为可重试 error
+    session.redo({ kind: "ui" });
+    const snapAfterRedo2 = session.getSnapshot();
+    assert.equal(snapAfterRedo2.nodes.some((n) => n.id === "after-undo-note"), true);
+    assert.equal(snapAfterRedo2.nodes.find((n) => n.id === undoTargetId)?.metadata?.status, "error");
+    assert.equal(snapAfterRedo2.nodes.find((n) => n.id === undoTargetId)?.metadata?.images?.[0]?.status, "error");
 });
 
-test("G2：创作页浏览器插件不写虚假服务端 taskId，离页重开零虚假 wait/read 与零自动重发，标准渠道保留恢复", async (t) => {
+test("G2 + S2：创作页浏览器插件不写虚假服务端 taskId，离页重开零虚假 wait/read 与零自动重发，标准渠道保留真实图片恢复", async (t) => {
     let waitCalls = 0;
     let readCalls = 0;
     let providerRunCount = 0;
     let providerAbortSeen = false;
+    const providerStarted = deferred<void>();
+    const stdRecoveredDone = deferred<void>();
+
+    await memoryStorage.images.setItem("image:std-recovered", new Blob(["recovered-png-bytes"], { type: "image/png" }));
 
     taskSpy.read = async () => { readCalls += 1; throw new ModelExecutionError("MODEL_TASK_MISSING"); };
-    taskSpy.wait = async () => { waitCalls += 1; return { taskId: "std-slot", revision: "1", action: "image" as const, status: "completed" as const, updatedAt: Date.now(), result: [] }; };
+    taskSpy.wait = async () => {
+        waitCalls += 1;
+        return {
+            taskId: "std-slot",
+            revision: "1",
+            action: "image" as const,
+            status: "completed" as const,
+            updatedAt: Date.now(),
+            result: [{ collection: "images" as const, key: "image:std-recovered", mimeType: "image/png" }],
+        };
+    };
     taskSpy.cancel = async () => undefined;
     t.after(() => { taskSpy.read = undefined; taskSpy.wait = undefined; taskSpy.cancel = undefined; });
 
@@ -1047,6 +1289,7 @@ test("G2：创作页浏览器插件不写虚假服务端 taskId，离页重开�
         Editor: () => null,
         generateImages: async (input) => {
             providerRunCount += 1;
+            providerStarted.resolve();
             return new Promise<string[]>((_, reject) => {
                 input.signal?.addEventListener("abort", () => { providerAbortSeen = true; reject(new DOMException("Aborted", "AbortError")); }, { once: true });
             });
@@ -1068,7 +1311,10 @@ test("G2：创作页浏览器插件不写虚假服务端 taskId，离页重开�
     function CreateHarness({ activeConfig }: { activeConfig: AiConfig }) {
         createApi = useCreateGeneration(
             {
-                upsert: (log) => { logs.set(log.id, log); },
+                upsert: (log) => {
+                    logs.set(log.id, log);
+                    if (log.id === "std-pending-log" && log.status === "success") stdRecoveredDone.resolve();
+                },
                 update: (id, fn) => { const cur = logs.get(id); if (cur) logs.set(id, fn(cur)); },
                 remove: (ids) => { for (const id of ids) logs.delete(id); },
             },
@@ -1089,7 +1335,7 @@ test("G2：创作页浏览器插件不写虚假服务端 taskId，离页重开�
         references: [],
         onLog: (log) => { createdLog = log; },
     });
-    await new Promise((r) => setTimeout(r, 20));
+    await providerStarted.promise;
     assert.ok(createdLog);
     assert.equal(createdLog.tasks, undefined, "browser provider must NOT write fake log.tasks");
     pageSignalRef.current.abort();
@@ -1104,12 +1350,12 @@ test("G2：创作页浏览器插件不写虚假服务端 taskId，离页重开�
     const statuses = await readWorkbenchStatus("image", createdLog.id);
     assert.equal(statuses[0]?.status, "interrupted");
     createApi.resume({ ...createdLog, status: "pending" });
-    await new Promise((r) => setTimeout(r, 15));
+    await Promise.resolve();
     assert.equal(readCalls, 0);
     assert.equal(waitCalls, 0);
     assert.equal(providerRunCount, 1, "must not auto-resubmit plugin job on reopen");
 
-    // 3. 标准渠道对照：存在 log.tasks 时 resume 正常走 models.tasks.wait 恢复
+    // 3. 标准渠道对照：存在 log.tasks 时 resume 走 models.tasks.wait 恢复真实图片并落盘为 success
     const stdPendingLog = {
         ...createdLog,
         id: "std-pending-log",
@@ -1121,7 +1367,11 @@ test("G2：创作页浏览器插件不写虚假服务端 taskId，离页重开�
     };
     await memoryStorage.imageRecords.setItem(stdPendingLog.id, stdPendingLog);
     createApi.resume(stdPendingLog);
-    await new Promise((r) => setTimeout(r, 20));
+    await stdRecoveredDone.promise;
     assert.equal(waitCalls, 1, "standard channel must retain server task resume");
+    const recoveredRecord = await memoryStorage.imageRecords.getItem<any>("std-pending-log");
+    assert.equal(recoveredRecord?.status, "success");
+    assert.equal(recoveredRecord?.images?.length, 1);
+    assert.equal(recoveredRecord?.images?.[0]?.storageKey, "image:std-recovered");
     void useCanvasStore;
 });

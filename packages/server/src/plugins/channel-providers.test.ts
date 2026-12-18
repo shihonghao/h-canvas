@@ -34,7 +34,7 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
             name: "本地引擎",
             baseUrl: "http://127.0.0.1:8188",
             providerId: "demo-engine:provider",
-            providerConfig: { authMode: "none", timeoutSec: 600, features: { ws: true } },
+            providerConfig: { authMode: "bearer", timeoutSec: 600, tokenTimeoutSec: 90, auth: { header: "X-Auth" }, features: { ws: true } },
             groups: [],
         },
     ];
@@ -48,59 +48,75 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
     assert.equal(saved.channels[0].groups[0].apiKey, "");
     assert.equal(saved.channels[0].groups[0].hasApiKey, true);
     assert.equal(saved.channels[0].providerId, undefined);
-    // 插件渠道字段完整透传并持久化
+    // 插件渠道字段完整透传并持久化（含 authMode/timeoutSec/tokenTimeoutSec/auth.header 等非敏感配置）
+    const expectedSafeConfig = { authMode: "bearer", timeoutSec: 600, tokenTimeoutSec: 90, auth: { header: "X-Auth" }, features: { ws: true } };
     assert.equal(saved.channels[1].providerId, "demo-engine:provider");
-    assert.deepEqual(saved.channels[1].providerConfig, { authMode: "none", timeoutSec: 600, features: { ws: true } });
+    assert.deepEqual(saved.channels[1].providerConfig, expectedSafeConfig);
 
     const reloaded = await storage.read<ModelChannel[]>("privateChannels", "channels");
     assert.ok(reloaded?.value);
     assert.equal(reloaded.value[0].groups[0].apiKey, "sk-secret-key");
     assert.equal(reloaded.value[1].providerId, "demo-engine:provider");
-    assert.deepEqual(reloaded.value[1].providerConfig, { authMode: "none", timeoutSec: 600, features: { ws: true } });
+    assert.deepEqual(reloaded.value[1].providerConfig, expectedSafeConfig);
 
     const exposed = publicChannels(reloaded.value);
     assert.equal(exposed[1].providerId, "demo-engine:provider");
-    assert.deepEqual(exposed[1].providerConfig, { authMode: "none", timeoutSec: 600, features: { ws: true } });
+    assert.deepEqual(exposed[1].providerConfig, expectedSafeConfig);
 
-    // B1 反例：嵌套敏感字段（auth.token / apiKey）必须被 channelsSchema 与 saveChannels 拒绝，不得写入私有记录
-    const leakyChannels: ModelChannel[] = [
-        {
-            id: "ch-leak",
-            name: "误传凭据引擎",
-            baseUrl: "http://127.0.0.1:8188",
-            providerId: "demo-engine:provider",
-            providerConfig: { authMode: "bearer", auth: { token: "test-marker-token" } },
-            groups: [],
-        },
+    // B1 完整矩阵反例：全部 10 类敏感键名必须被 channelsSchema 与 saveChannels 拒绝，不得写入 FsStorage 私有记录
+    const sensitiveConfigs: Array<[string, Record<string, unknown>]> = [
+        ["auth.token", { authMode: "bearer", auth: { token: "test-marker-auth-token" } }],
+        ["apiKey", { apiKey: "test-marker-apikey" }],
+        ["x_api_key", { x_api_key: "test-marker-x-api-key" }],
+        ["password", { password: "test-marker-password" }],
+        ["nested[0].clientSecret", { nested: [{ clientSecret: "test-marker-client-secret" }] }],
+        ["access_token", { access_token: "test-marker-access-token-snake" }],
+        ["ACCESS_TOKEN", { ACCESS_TOKEN: "test-marker-access-token-upper" }],
+        ["accessToken", { accessToken: "test-marker-access-token-camel" }],
+        ["headers[X-APIKey]", { headers: { "X-APIKey": "test-marker-x-apikey-header" } }],
+        ["accesstoken", { accesstoken: "test-marker-accesstoken-flat" }],
     ];
-    assert.equal(channelsSchema.safeParse(leakyChannels).success, false);
-    await assert.rejects(() => saveChannels(storage, leakyChannels, "client-2"), { code: "STORAGE_INVALID" });
-
-    const leakyApiKey: ModelChannel[] = [
-        {
-            id: "ch-leak-2",
-            name: "误传 apiKey 引擎",
-            baseUrl: "http://127.0.0.1:8188",
-            providerId: "demo-engine:provider",
-            providerConfig: { apiKey: "test-marker-apikey" },
-            groups: [],
-        },
-    ];
-    assert.equal(channelsSchema.safeParse(leakyApiKey).success, false);
-    await assert.rejects(() => saveChannels(storage, leakyApiKey, "client-3"), { code: "STORAGE_INVALID" });
+    for (const [label, providerConfig] of sensitiveConfigs) {
+        const leakyChannels: ModelChannel[] = [
+            {
+                id: `ch-leak-${label}`,
+                name: "误传凭据引擎",
+                baseUrl: "http://127.0.0.1:8188",
+                providerId: "demo-engine:provider",
+                providerConfig,
+                groups: [],
+            },
+        ];
+        assert.equal(channelsSchema.safeParse(leakyChannels).success, false, `channelsSchema must reject ${label}`);
+        await assert.rejects(() => saveChannels(storage, leakyChannels, `client-${label}`), { code: "STORAGE_INVALID" }, `saveChannels must reject ${label}`);
+    }
 
     // 确认私有磁盘仍只保留上次合法记录，未写入任何 test-marker
     const afterReject = await storage.read<ModelChannel[]>("privateChannels", "channels");
     assert.equal(JSON.stringify(afterReject?.value ?? []).includes("test-marker"), false);
 
-    // 纵深防御：即便存在历史脏数据，publicChannels 也必须剥离嵌套敏感键，同时保留合法 authMode 等公开配置
+    // 纵深防御：直接传入含全部 10 类脏标记的渠道时，publicChannels 必须全部剥离，同时完整保留合法公开配置（含未知/停用插件）
     const sanitized = publicChannels([
         {
             id: "ch-dirty",
             name: "停用或未知插件渠道",
             baseUrl: "http://127.0.0.1:8188",
             providerId: "unknown-plugin:provider",
-            providerConfig: { authMode: "bearer", timeoutSec: 300, auth: { token: "test-marker-dirty", type: "header" }, items: [{ secret: "test-marker-item", label: "ok" }] },
+            providerConfig: {
+                authMode: "bearer",
+                timeoutSec: 300,
+                tokenTimeoutSec: 90,
+                auth: { header: "X-Auth", token: "test-marker-auth-token" },
+                apiKey: "test-marker-apikey",
+                x_api_key: "test-marker-x-api-key",
+                password: "test-marker-password",
+                nested: [{ clientSecret: "test-marker-client-secret", label: "ok" }],
+                access_token: "test-marker-access-token-snake",
+                ACCESS_TOKEN: "test-marker-access-token-upper",
+                accessToken: "test-marker-access-token-camel",
+                headers: { "X-APIKey": "test-marker-x-apikey-header", "X-Client": "canvas" },
+                accesstoken: "test-marker-accesstoken-flat",
+            },
             groups: [],
         },
     ]);
@@ -108,7 +124,9 @@ test("服务端通道持久化：channelsSchema 与 saveChannels/publicChannels 
     assert.deepEqual(sanitized[0].providerConfig, {
         authMode: "bearer",
         timeoutSec: 300,
-        auth: { type: "header" },
-        items: [{ label: "ok" }],
+        tokenTimeoutSec: 90,
+        auth: { header: "X-Auth" },
+        nested: [{ label: "ok" }],
+        headers: { "X-Client": "canvas" },
     });
 });
