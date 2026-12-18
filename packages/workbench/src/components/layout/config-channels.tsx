@@ -1,20 +1,27 @@
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
+import type { PluginChannelProvider } from "@infinite-canvas/plugin-sdk";
+import type { RegisteredContribution } from "@infinite-canvas/plugin-sdk/runtime";
 import { Plus, Trash2 } from "lucide-react";
+import { DropdownMenu } from "radix-ui";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@infinite-canvas/plugin-sdk/ui/select";
 import { toast } from "sonner";
 import type { ModelChannel } from "@infinite-canvas/shared/channels";
 import { createModelChannel, createModelGroup, normalizeChannelModels, updateChannels, useConfigStore } from "@workbench/stores/use-config-store";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
+import { isChannelVisible, listActiveChannelProviders, useChannelProviderRevision } from "@workbench/lib/plugins/channel-providers";
+import { PluginChannelEditor } from "@workbench/components/plugins/plugin-channel-editor";
 import { ChannelEditorPanel } from "./channel-editor-panel";
 import { ChannelRemoveConfirmation } from "./channel-remove-confirmation";
 import styles from "./app-config-modal.module.css";
 import "./config-network.css";
 
 export function ConfigChannels({ signal }: { signal: AbortSignal }) {
+    useChannelProviderRevision();
     const config = useConfigStore((state) => state.config);
     const requestedSelection = useConfigStore((state) => state.configSelection);
-    const channels = config.channels;
+    const channels = config.channels.filter(isChannelVisible);
+    const activeProviders = listActiveChannelProviders();
     const selectedChannel = channels.find((channel) => channel.id === requestedSelection.channelId) ?? channels[0];
     const groupId = selectedChannel?.groups.find((group) => group.id === requestedSelection.groupId)?.id ?? selectedChannel?.groups[0]?.id;
     const saveChannels = (next: ModelChannel[]) => {
@@ -28,9 +35,25 @@ export function ConfigChannels({ signal }: { signal: AbortSignal }) {
         saveChannels(useConfigStore.getState().config.channels.map((item) => item.id === channel.id ? next : item));
     };
     const addChannel = () => {
+        const all = useConfigStore.getState().config.channels;
         const channel = createModelChannel({ name: `渠道 ${channels.length + 1}`, groups: [createModelGroup({ name: "默认分组" })] });
-        saveChannels([...channels, channel]);
+        saveChannels([...all, channel]);
         useConfigStore.setState({ configSelection: { tab: "builtin:channels", channelId: channel.id, groupId: channel.groups[0]?.id } });
+    };
+    const addProviderChannel = (provider: RegisteredContribution<PluginChannelProvider>) => {
+        let defaults: Partial<Pick<ModelChannel, "name" | "baseUrl" | "providerConfig">> | undefined;
+        try { defaults = provider.value.createDefaultChannel?.(); }
+        catch (error) { console.error(`[plugins] ${provider.pluginId} ${provider.id} createDefaultChannel failed`, error); }
+        const all = useConfigStore.getState().config.channels;
+        const channel = createModelChannel({
+            name: defaults?.name || provider.value.title,
+            baseUrl: defaults?.baseUrl ?? "",
+            providerId: provider.id,
+            ...(defaults?.providerConfig !== undefined ? { providerConfig: defaults.providerConfig } : {}),
+            groups: [],
+        });
+        saveChannels([...all, channel]);
+        useConfigStore.setState({ configSelection: { tab: "builtin:channels", channelId: channel.id } });
     };
     const addGroup = (channel: ModelChannel) => {
         const group = createModelGroup({ name: `分组 ${channel.groups.length + 1}` });
@@ -42,7 +65,7 @@ export function ConfigChannels({ signal }: { signal: AbortSignal }) {
             toast.warning("至少保留一个渠道", workbenchMessageOptions.warning);
             return;
         }
-        saveChannels(channels.filter((channel) => channel.id !== id));
+        saveChannels(useConfigStore.getState().config.channels.filter((channel) => channel.id !== id));
         if (selectedChannel?.id === id) useConfigStore.setState({ configSelection: { tab: "builtin:channels" } });
     };
     const deleteGroup = (channel: ModelChannel, id: string) => {
@@ -55,65 +78,111 @@ export function ConfigChannels({ signal }: { signal: AbortSignal }) {
     const chooseGroup = (id: string) => useConfigStore.setState({ configSelection: { tab: "builtin:channels", channelId: selectedChannel!.id, groupId: id } });
     return <div className={`${styles.channels} flex min-h-0 flex-1 flex-col`}>
         <div data-channel-navigation className="settings-network generation-workspace-controls shrink-0 border-b border-(--channel-line) p-3 lg:hidden">
-            <div className="mb-2 flex items-center justify-between text-xs"><span>渠道</span><Button type="button" variant="ghost" size="xs" aria-label="新增渠道" className="w-6 px-0!" onClick={addChannel}><Plus aria-hidden className="size-3.5" /></Button></div>
+            <div className="mb-2 flex items-center justify-between text-xs"><span>渠道</span><AddChannelButton compact providers={activeProviders} onAddStandard={addChannel} onAddProvider={addProviderChannel} /></div>
             <div className="flex items-center gap-2">
                 <Select value={selectedChannel?.id} onValueChange={chooseChannel}>
                     <SelectTrigger aria-label="选择渠道" className={styles.channelSelect}><SelectValue placeholder="选择渠道" /></SelectTrigger>
                     <SelectContent>{channels.map((channel) => <SelectItem key={channel.id} value={channel.id}>{channel.name}</SelectItem>)}</SelectContent>
                 </Select>
-                {selectedChannel && <RemoveNavigationItem key={selectedChannel.id} title="删除渠道" label={`删除渠道 ${selectedChannel.name}`} question={`删除渠道「${selectedChannel.name}」及全部分组？`} onConfirm={() => deleteChannel(selectedChannel.id)} />}
+                {selectedChannel && <RemoveNavigationItem key={selectedChannel.id} title="删除渠道" label={`删除渠道 ${selectedChannel.name}`} question={selectedChannel.providerId ? `删除渠道「${selectedChannel.name}」？` : `删除渠道「${selectedChannel.name}」及全部分组？`} onConfirm={() => deleteChannel(selectedChannel.id)} />}
             </div>
         </div>
         <div className="flex min-h-0 flex-1">
             <div data-channel-navigation className="settings-network generation-workspace-controls hidden w-44 shrink-0 flex-col border-r border-(--channel-line) lg:flex">
-                <div className="flex h-14 shrink-0 items-center justify-between px-4"><h2 className="m-0 text-sm font-semibold">渠道</h2><Button type="button" variant="ghost" size="xs" className="w-6 px-0!" aria-label="新增渠道" title="新增渠道" onClick={addChannel}><Plus aria-hidden className="size-4" /></Button></div>
+                <div className="flex h-14 shrink-0 items-center justify-between px-4"><h2 className="m-0 text-sm font-semibold">渠道</h2><AddChannelButton providers={activeProviders} onAddStandard={addChannel} onAddProvider={addProviderChannel} /></div>
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain px-2 pb-3">
                     {channels.map((channel) => <div key={channel.id} className={styles.channelOption} data-active={selectedChannel?.id === channel.id}>
                         <button type="button" className={`${styles.channelName} cursor-pointer py-2 text-left text-sm font-medium`} aria-current={selectedChannel?.id === channel.id} title={channel.name} onClick={() => chooseChannel(channel.id)}>{channel.name}</button>
-                        <RemoveNavigationItem compact title="删除渠道" label={`删除渠道 ${channel.name}`} question={`删除渠道「${channel.name}」及全部分组？`} onConfirm={() => deleteChannel(channel.id)} />
+                        <RemoveNavigationItem compact title="删除渠道" label={`删除渠道 ${channel.name}`} question={channel.providerId ? `删除渠道「${channel.name}」？` : `删除渠道「${channel.name}」及全部分组？`} onConfirm={() => deleteChannel(channel.id)} />
                     </div>)}
                 </div>
             </div>
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-                {selectedChannel ? <div className="settings-network generation-workspace-controls shrink-0 border-b border-(--channel-line) p-4">
-                    <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
-                        <label className="grid min-w-0 gap-1.5 text-xs font-medium">渠道名称<Input className="settings-network-field text-sm! font-normal!" value={selectedChannel.name} onChange={(event) => updateChannel({ ...selectedChannel, name: event.target.value })} /></label>
-                        <label className="grid min-w-0 gap-1.5 text-xs font-medium">服务地址<Input className="settings-network-field text-sm! font-normal!" value={selectedChannel.baseUrl} onChange={(event) => updateChannel({ ...selectedChannel, baseUrl: event.target.value })} placeholder="https://api.example.com" /></label>
-                    </div>
-                </div> : null}
-                <div data-channel-navigation className="settings-network generation-workspace-controls shrink-0 border-b border-(--channel-line) p-3 lg:hidden">
-                    <div className="mb-2 flex items-center justify-between text-xs"><span>Key 分组</span><Button type="button" variant="ghost" size="xs" className="w-6 px-0!" aria-label="新增分组" disabled={!selectedChannel} onClick={() => addGroup(selectedChannel!)}><Plus aria-hidden className="size-3.5" /></Button></div>
-                    <div className="flex items-center gap-2">
-                        <Select value={groupId} onValueChange={chooseGroup} disabled={!selectedChannel}>
-                            <SelectTrigger aria-label="选择 Key 分组" className={styles.channelSelect}><SelectValue placeholder="选择分组" /></SelectTrigger>
-                            <SelectContent>{(selectedChannel?.groups ?? []).map((group) => <SelectItem key={group.id} value={group.id}>{group.name}</SelectItem>)}</SelectContent>
-                        </Select>
-                        {selectedChannel && groupId && <RemoveNavigationItem key={groupId} title="删除分组" label="删除当前分组" question="删除此分组及其中的模型？" onConfirm={() => deleteGroup(selectedChannel, groupId)} />}
-                    </div>
-                </div>
-                <div className="flex min-h-0 flex-1">
-                    <div data-channel-navigation className="settings-network generation-workspace-controls hidden w-40 shrink-0 flex-col border-r border-(--channel-line) lg:flex">
-                        <div className="flex h-14 shrink-0 items-center justify-between px-4"><h2 className="m-0 text-sm font-semibold">Key 分组</h2><Button type="button" variant="ghost" size="xs" className="w-6 px-0!" aria-label="新增分组" title="新增分组" disabled={!selectedChannel} onClick={() => addGroup(selectedChannel!)}><Plus aria-hidden className="size-4" /></Button></div>
-                        <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain px-2 pb-3">
-                            {selectedChannel ? <>
-                                {selectedChannel.groups.map((group) => <div key={group.id} className={styles.channelOption} data-active={groupId === group.id}>
-                                    <button type="button" className={`${styles.channelName} cursor-pointer py-2 text-left text-sm`} aria-current={groupId === group.id} title={group.name} onClick={() => chooseGroup(group.id)}>{group.name}</button>
-                                    <RemoveNavigationItem compact title="删除分组" label={`删除分组 ${group.name}`} question={`删除分组「${group.name}」及其中的模型？`} onConfirm={() => deleteGroup(selectedChannel, group.id)} />
-                                </div>)}
-                                {!selectedChannel.groups.length ? <p className="px-2 text-xs text-muted-foreground">点击 + 新增分组</p> : null}
-                            </> : <p className="px-2 text-xs text-muted-foreground">请先选择渠道</p>}
+                {selectedChannel?.providerId ? (
+                    <PluginChannelEditor
+                        key={selectedChannel.id}
+                        channel={selectedChannel}
+                        signal={signal}
+                        onChange={(patch) => {
+                            const current = useConfigStore.getState().config.channels.find((item) => item.id === selectedChannel.id);
+                            if (!current) return;
+                            updateChannel({
+                                ...current,
+                                ...(patch.name !== undefined ? { name: patch.name } : {}),
+                                ...(patch.baseUrl !== undefined ? { baseUrl: patch.baseUrl } : {}),
+                                ...(patch.providerConfig !== undefined ? { providerConfig: patch.providerConfig } : {}),
+                            });
+                        }}
+                        onCloseSettings={() => useConfigStore.getState().setConfigDialogOpen(false)}
+                    />
+                ) : <>
+                    {selectedChannel ? <div className="settings-network generation-workspace-controls shrink-0 border-b border-(--channel-line) p-4">
+                        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+                            <label className="grid min-w-0 gap-1.5 text-xs font-medium">渠道名称<Input className="settings-network-field text-sm! font-normal!" value={selectedChannel.name} onChange={(event) => updateChannel({ ...selectedChannel, name: event.target.value })} /></label>
+                            <label className="grid min-w-0 gap-1.5 text-xs font-medium">服务地址<Input className="settings-network-field text-sm! font-normal!" value={selectedChannel.baseUrl} onChange={(event) => updateChannel({ ...selectedChannel, baseUrl: event.target.value })} placeholder="https://api.example.com" /></label>
+                        </div>
+                    </div> : null}
+                    <div data-channel-navigation className="settings-network generation-workspace-controls shrink-0 border-b border-(--channel-line) p-3 lg:hidden">
+                        <div className="mb-2 flex items-center justify-between text-xs"><span>Key 分组</span><Button type="button" variant="ghost" size="xs" className="w-6 px-0!" aria-label="新增分组" disabled={!selectedChannel} onClick={() => addGroup(selectedChannel!)}><Plus aria-hidden className="size-3.5" /></Button></div>
+                        <div className="flex items-center gap-2">
+                            <Select value={groupId} onValueChange={chooseGroup} disabled={!selectedChannel}>
+                                <SelectTrigger aria-label="选择 Key 分组" className={styles.channelSelect}><SelectValue placeholder="选择分组" /></SelectTrigger>
+                                <SelectContent>{(selectedChannel?.groups ?? []).map((group) => <SelectItem key={group.id} value={group.id}>{group.name}</SelectItem>)}</SelectContent>
+                            </Select>
+                            {selectedChannel && groupId && <RemoveNavigationItem key={groupId} title="删除分组" label="删除当前分组" question="删除此分组及其中的模型？" onConfirm={() => deleteGroup(selectedChannel, groupId)} />}
                         </div>
                     </div>
-                    <div className="min-h-0 min-w-0 flex-1">
-                        {selectedChannel ? <ChannelEditorPanel key={`${selectedChannel.id}:${groupId ?? ""}`} channel={selectedChannel} groupId={groupId} onChange={updateChannel} /> : <div className="flex h-full flex-col">
-                            <h2 className="m-0 flex h-14 shrink-0 items-center border-b border-(--channel-line) px-4 text-sm font-semibold">模型</h2>
-                            <div className="flex flex-1 items-center justify-center px-6 text-sm text-muted-foreground">选择渠道和分组，管理模型及调用方式。</div>
-                        </div>}
+                    <div className="flex min-h-0 flex-1">
+                        <div data-channel-navigation className="settings-network generation-workspace-controls hidden w-40 shrink-0 flex-col border-r border-(--channel-line) lg:flex">
+                            <div className="flex h-14 shrink-0 items-center justify-between px-4"><h2 className="m-0 text-sm font-semibold">Key 分组</h2><Button type="button" variant="ghost" size="xs" className="w-6 px-0!" aria-label="新增分组" title="新增分组" disabled={!selectedChannel} onClick={() => addGroup(selectedChannel!)}><Plus aria-hidden className="size-4" /></Button></div>
+                            <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain px-2 pb-3">
+                                {selectedChannel ? <>
+                                    {selectedChannel.groups.map((group) => <div key={group.id} className={styles.channelOption} data-active={groupId === group.id}>
+                                        <button type="button" className={`${styles.channelName} cursor-pointer py-2 text-left text-sm`} aria-current={groupId === group.id} title={group.name} onClick={() => chooseGroup(group.id)}>{group.name}</button>
+                                        <RemoveNavigationItem compact title="删除分组" label={`删除分组 ${group.name}`} question={`删除分组「${group.name}」及其中的模型？`} onConfirm={() => deleteGroup(selectedChannel, group.id)} />
+                                    </div>)}
+                                    {!selectedChannel.groups.length ? <p className="px-2 text-xs text-muted-foreground">点击 + 新增分组</p> : null}
+                                </> : <p className="px-2 text-xs text-muted-foreground">请先选择渠道</p>}
+                            </div>
+                        </div>
+                        <div className="min-h-0 min-w-0 flex-1">
+                            {selectedChannel ? <ChannelEditorPanel key={`${selectedChannel.id}:${groupId ?? ""}`} channel={selectedChannel} groupId={groupId} onChange={updateChannel} /> : <div className="flex h-full flex-col">
+                                <h2 className="m-0 flex h-14 shrink-0 items-center border-b border-(--channel-line) px-4 text-sm font-semibold">模型</h2>
+                                <div className="flex flex-1 items-center justify-center px-6 text-sm text-muted-foreground">选择渠道和分组，管理模型及调用方式。</div>
+                            </div>}
+                        </div>
                     </div>
-                </div>
+                </>}
             </div>
         </div>
     </div>;
+}
+
+function AddChannelButton({ compact, providers, onAddStandard, onAddProvider }: { compact?: boolean; providers: readonly RegisteredContribution<PluginChannelProvider>[]; onAddStandard: () => void; onAddProvider: (provider: RegisteredContribution<PluginChannelProvider>) => void }) {
+    const icon = <Plus aria-hidden className={compact ? "size-3.5" : "size-4"} />;
+    if (!providers.length) {
+        return <Button type="button" variant="ghost" size="xs" aria-label="新增渠道" title={compact ? undefined : "新增渠道"} className="w-6 px-0!" onClick={onAddStandard}>{icon}</Button>;
+    }
+    return <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+            <Button type="button" variant="ghost" size="xs" aria-label="新增渠道" title={compact ? undefined : "新增渠道"} className="w-6 px-0!">{icon}</Button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+            <DropdownMenu.Content align="end" sideOffset={4} className="workbench-dialog z-[1101] min-w-44 rounded-lg border border-border bg-popover p-1 text-popover-foreground shadow-lg" onEscapeKeyDown={(event) => event.stopPropagation()}>
+                <DropdownMenu.Item className="flex cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-sm outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground" onSelect={onAddStandard}>标准渠道</DropdownMenu.Item>
+                <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                {providers.map((provider) => (
+                    <DropdownMenu.Item key={provider.id} className="flex cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-sm outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground" onSelect={() => onAddProvider(provider)}>
+                        {provider.value.icon ? <span className="flex size-4 shrink-0 items-center justify-center">{provider.value.icon}</span> : null}
+                        <span className="min-w-0 flex-1">
+                            <span className="block truncate">{provider.value.title}</span>
+                            {provider.value.description ? <span className="block truncate text-xs text-muted-foreground">{provider.value.description}</span> : null}
+                        </span>
+                    </DropdownMenu.Item>
+                ))}
+            </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+    </DropdownMenu.Root>;
 }
 
 function RemoveNavigationItem({ title, label, question, compact, onConfirm }: { title: string; label: string; question: string; compact?: boolean; onConfirm: () => void }) {

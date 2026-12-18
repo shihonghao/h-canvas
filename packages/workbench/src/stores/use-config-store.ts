@@ -11,6 +11,7 @@ import { defaultCallScriptId } from "@workbench/lib/model-utils";
 import { defaultGenerationOptions, normalizeGenerationOptions, type GenerationOptions } from "@workbench/lib/generation-options";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { listCallScripts } from "./use-call-script-store";
+import { decodeProviderModel, encodeProviderGroupId, findProviderModel, listSelectableProviderModels, validateProviderModel } from "@workbench/lib/plugins/channel-providers";
 import type { ModelChannel, ModelGroup, ChannelModel } from "@infinite-canvas/shared/channels";
 import type { CallScript, ModelCapability } from "@infinite-canvas/shared/models";
 import type { AgentModelSettings, ModelCall, ReasoningEffort } from "@infinite-canvas/shared/model-execution";
@@ -116,12 +117,21 @@ export function findModelGroup(channels: ModelChannel[], groupId: string) {
 }
 
 export function findGroupModel(config: AiConfig, value: string) {
+    if (decodeProviderModel(value)) {
+        const target = findProviderModel(config.channels, value);
+        if (!target?.provider || !target.model) return undefined;
+        return {
+            channel: target.channel,
+            group: { id: encodeProviderGroupId(target.channel.id), name: target.model.groupLabel || target.provider.value.title, apiKey: "", hasApiKey: false, models: [] },
+            model: { name: target.model.id, capability: target.model.capability },
+        };
+    }
     const decoded = decodeGroupModel(value);
     if (decoded) {
         const target = findModelGroup(config.channels, decoded.groupId);
         return target && { ...target, model: target.group.models.find((item) => item.name === decoded.model) };
     }
-    const matches = config.channels.flatMap((channel) => channel.groups.flatMap((group) => group.models.filter((model) => model.name === value).map((model) => ({ channel, group, model }))));
+    const matches = config.channels.flatMap((channel) => channel.providerId ? [] : channel.groups.flatMap((group) => group.models.filter((model) => model.name === value).map((model) => ({ channel, group, model }))));
     return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -142,11 +152,26 @@ export function resolveModelForCapability(config: AiConfig, currentModel: string
 }
 
 export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
-    if (!capability) return config.models;
-    return config.channels.flatMap((channel) => channel.groups.flatMap((group) => group.models.filter((model) => model.capability === capability).map((model) => encodeGroupModel(group.id, model.name))));
+    const standard = capability
+        ? config.channels.flatMap((channel) => channel.providerId ? [] : channel.groups.flatMap((group) => group.models.filter((model) => model.capability === capability).map((model) => encodeGroupModel(group.id, model.name))))
+        : config.models;
+    const providerModels = listSelectableProviderModels(config.channels, capability);
+    return providerModels.length ? [...standard, ...providerModels] : standard;
 }
 
 export function getModelConfigIssue(config: AiConfig, value: string, scripts: CallScript[] = listCallScripts(), requestedScriptId?: string) {
+    const providerDecoded = decodeProviderModel(value);
+    if (providerDecoded) {
+        const target = findProviderModel(config.channels, value);
+        if (!target) return { message: `模型「${providerDecoded.modelId}」原来使用的渠道已不存在，请在生成面板重新选择。` };
+        if (!target.provider) return { message: `渠道「${target.channel.name}」所属插件未启用或已卸载，请重新启用插件或在生成面板切换模型。` };
+        if (!target.model) return { message: `渠道「${target.channel.name}」中未找到模型「${providerDecoded.modelId}」，请检查渠道配置或在生成面板重新选择。`, channelId: target.channel.id };
+        if (target.provider.value.authMode === "required" && !target.channel.groups.some((item) => item.apiKey || item.hasApiKey)) {
+            return { message: `渠道「${target.channel.name}」未填写密钥，请编辑该渠道并填写 API Key。`, channelId: target.channel.id };
+        }
+        const message = validateProviderModel(target.channel, target.model.id);
+        return message ? { message, channelId: target.channel.id } : null;
+    }
     const decoded = decodeGroupModel(value);
     const name = modelOptionName(value);
     const { channel, group, model } = findGroupModel(config, value) || {};
@@ -210,8 +235,15 @@ export function createModelGroup({ id = nanoid(), name = "新分组", apiKey = "
     return { id, name, apiKey, hasApiKey, models: normalizeChannelModels(models) };
 }
 
-export function createModelChannel({ id = nanoid(), name = "新渠道", baseUrl = "", groups = [] }: Partial<ModelChannel> = {}): ModelChannel {
-    return { id, name, baseUrl, groups: groups.map(createModelGroup) };
+export function createModelChannel({ id = nanoid(), name = "新渠道", baseUrl = "", groups = [], providerId, providerConfig }: Partial<ModelChannel> = {}): ModelChannel {
+    return {
+        id,
+        name,
+        baseUrl,
+        groups: groups.map(createModelGroup),
+        ...(providerId ? { providerId } : {}),
+        ...(providerConfig !== undefined ? { providerConfig } : {}),
+    };
 }
 
 export function encodeGroupModel(groupId: string, model: string) {
@@ -229,6 +261,15 @@ export function modelOptionName(value: string) {
 }
 
 export function modelOptionLabel(config: AiConfig, value: string) {
+    const providerDecoded = decodeProviderModel(value);
+    if (providerDecoded) {
+        const target = findProviderModel(config.channels, value);
+        if (target?.model) {
+            const detail = target.model.groupLabel ? `${target.channel.name} · ${target.model.groupLabel}` : target.channel.name;
+            return `${target.model.label}（${detail}）`;
+        }
+        return target ? `${providerDecoded.modelId}（${target.channel.name}）` : providerDecoded.modelId;
+    }
     const decoded = decodeGroupModel(value);
     if (!decoded) return value;
     const target = findModelGroup(config.channels, decoded.groupId);
@@ -236,7 +277,7 @@ export function modelOptionLabel(config: AiConfig, value: string) {
 }
 
 export function modelOptionsFromChannels(channels: ModelChannel[]) {
-    return channels.flatMap((channel) => channel.groups.flatMap((group) => group.models.map((model) => encodeGroupModel(group.id, model.name))));
+    return channels.flatMap((channel) => channel.providerId ? [] : channel.groups.flatMap((group) => group.models.map((model) => encodeGroupModel(group.id, model.name))));
 }
 
 export function normalizeModelOptionValue(value: string | undefined, channels: ModelChannel[]) {
@@ -249,6 +290,21 @@ export function normalizeModelOptionValue(value: string | undefined, channels: M
 export function resolveModelRequestConfig(config: AiConfig, value: string, requestedScriptId?: string): ModelCall {
     const issue = getModelConfigIssue(config, value, undefined, requestedScriptId);
     if (issue) throw new Error(issue.message);
+    if (decodeProviderModel(value)) {
+        const target = findProviderModel(config.channels, value)!;
+        return {
+            groupId: encodeProviderGroupId(target.channel.id),
+            model: target.model!.id,
+            baseUrl: target.channel.baseUrl,
+            apiKey: "",
+            systemPrompt: config.systemPrompt,
+            reasoningEffort: config.reasoningEffort,
+            scriptId: "",
+            script: "",
+            providerId: target.channel.providerId,
+            channelId: target.channel.id,
+        };
+    }
     const { channel, group, model } = findGroupModel(config, value)!;
     const scriptId = requestedScriptId ?? model!.scriptId ?? defaultCallScriptId(model!.name, model!.capability);
     const callScript = listCallScripts().find((item) => item.id === scriptId)!;
@@ -299,7 +355,7 @@ async function importChannelFromUrl() {
     history.replaceState(null, "", `${location.pathname}${params.size ? `?${params}` : ""}${location.hash}`);
     if (apiKey) toast.warning("温馨提示：您的密钥出现在了网页地址中，建议使用完后轮换密钥，避免泄漏。", { ...workbenchMessageOptions.warning, duration: 15000 });
     const current = useConfigStore.getState().config.channels;
-    const existing = current.find((item) => item.baseUrl.replace(/\/+$/, "") === baseUrl);
+    const existing = current.find((item) => !item.providerId && item.baseUrl.replace(/\/+$/, "") === baseUrl);
     const sameKey = existing?.groups.find((item) => item.apiKey === apiKey);
     if (existing && (!apiKey || sameKey)) {
         useConfigStore.setState({ isConfigOpen: true, configSelection: { tab: "builtin:channels", channelId: existing.id, groupId: sameKey?.id ?? existing.groups[0]?.id } });

@@ -2,8 +2,10 @@ import { createParser } from "eventsource-parser";
 import { assertModelTaskTarget, modelAssetUrl, modelErrorMessages, ModelExecutionError, type LocalModelRequest, type ModelAsset, type ModelErrorCode, type ModelMediaInput, type ModelSource, type ModelStreamEvent, type ModelTask } from "@infinite-canvas/shared/model-http";
 import type { ModelCall, ModelTextEvent } from "@infinite-canvas/shared/model-execution";
 import { storage } from "@workbench/services/storage/runtime";
+import { imageToDataUrl } from "@workbench/services/image-storage";
 import { storedAssetFromUrl } from "@workbench/lib/media-source";
-import { channelWrites } from "@workbench/stores/use-config-store";
+import { executeProviderImages } from "@workbench/lib/plugins/channel-providers";
+import { channelWrites, useConfigStore } from "@workbench/stores/use-config-store";
 import { workspaceConfigWrites } from "@workbench/stores/use-workspace-config-store";
 import { callScriptsSaved } from "@workbench/stores/use-call-script-store";
 import type { ModelAdapter, ModelRequestOptions } from "./types";
@@ -207,9 +209,31 @@ export function createHttpModels(): ModelAdapter {
             throw error instanceof ModelExecutionError ? error : new ModelExecutionError("MODEL_UNAVAILABLE");
         }
     }
+    async function readProviderImages(inputs: ModelMediaInput[], signal?: AbortSignal) {
+        signal?.throwIfAborted();
+        const results = await Promise.allSettled(inputs.map(async (media) => {
+            signal?.throwIfAborted();
+            if (media.storageKey) return imageToDataUrl(media, { signal });
+            if (!media.url) throw new ModelExecutionError("MODEL_REFERENCE_MISSING");
+            const saved = storedAssetFromUrl(media.url);
+            if (saved?.collection === "images") return imageToDataUrl({ storageKey: saved.key }, { signal });
+            return media.url;
+        }));
+        signal?.throwIfAborted();
+        const failed = results.find((result) => result.status === "rejected");
+        if (failed?.status === "rejected") {
+            console.error("[models] read provider reference", failed.reason);
+            throw new ModelExecutionError("MODEL_REFERENCE_MISSING");
+        }
+        return results.map((result) => (result as PromiseFulfilledResult<string>).value);
+    }
     return observeModels({
         tasks,
         async generateImages(request, options) {
+            if (request.call.providerId) {
+                const images = await readProviderImages(request.images, options?.signal);
+                return executeProviderImages(useConfigStore.getState().config.channels, { call: request.call, prompt: request.prompt, images, options: request.options }, { signal: options?.signal, onProgress: options?.onProgress });
+            }
             const images = await Promise.all(request.images.map((image) => source(image, "images", options?.signal)));
             return (await execute<ModelAsset[]>("image", request.call, { prompt: request.prompt, images, options: request.options }, options)).map(modelAssetUrl);
         },

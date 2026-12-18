@@ -2,6 +2,8 @@ import { network } from "@workbench/services/network/runtime";
 import { executeModel } from "@infinite-canvas/model-runtime/execute";
 import type { ModelCall } from "@infinite-canvas/shared/model-execution";
 import { useCallScriptStore } from "@workbench/stores/use-call-script-store";
+import { useConfigStore } from "@workbench/stores/use-config-store";
+import { executeProviderImages } from "@workbench/lib/plugins/channel-providers";
 import { createBrowserScriptHost } from "../model-plugin";
 import type { ModelAdapter, ModelRequestOptions } from "./types";
 import { observeModels } from "./observe";
@@ -54,6 +56,10 @@ export function createBrowserModels(): ModelAdapter {
             }
         },
         async generateImages({ call, images, ...request }, options) {
+            if (call.providerId) {
+                const resolved = await readReferences(images.map((media) => ({ media, kind: "image" as const })), options?.signal);
+                return executeProviderImages(useConfigStore.getState().config.channels, { call, ...request, images: resolved }, { signal: options?.signal, onProgress: options?.onProgress });
+            }
             return executeModel({ ...browserRun(call, options), ...request, action: "image", inputs: async (signal) => ({
                 images: await readReferences(images.map((media) => ({ media, kind: "image" as const })), signal),
             }) }, createBrowserScriptHost(options?.signal));
