@@ -12,7 +12,7 @@ import { defaultGenerationOptions, normalizeGenerationOptions, type GenerationOp
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { listCallScripts } from "./use-call-script-store";
 import { decodeProviderModel, encodeProviderGroupId, findProviderModel, listSelectableProviderModels, validateProviderModel } from "@workbench/lib/plugins/channel-providers";
-import type { ModelChannel, ModelGroup, ChannelModel } from "@infinite-canvas/shared/channels";
+import { providerConfigSchema, sanitizeChannelPublicConfig, type ModelChannel, type ModelGroup, type ChannelModel } from "@infinite-canvas/shared/channels";
 import type { CallScript, ModelCapability } from "@infinite-canvas/shared/models";
 import type { AgentModelSettings, ModelCall, ReasoningEffort } from "@infinite-canvas/shared/model-execution";
 
@@ -166,9 +166,6 @@ export function getModelConfigIssue(config: AiConfig, value: string, scripts: Ca
         if (!target) return { message: `模型「${providerDecoded.modelId}」原来使用的渠道已不存在，请在生成面板重新选择。` };
         if (!target.provider) return { message: `渠道「${target.channel.name}」所属插件未启用或已卸载，请重新启用插件或在生成面板切换模型。` };
         if (!target.model) return { message: `渠道「${target.channel.name}」中未找到模型「${providerDecoded.modelId}」，请检查渠道配置或在生成面板重新选择。`, channelId: target.channel.id };
-        if (target.provider.value.authMode === "required" && !target.channel.groups.some((item) => item.apiKey || item.hasApiKey)) {
-            return { message: `渠道「${target.channel.name}」未填写密钥，请编辑该渠道并填写 API Key。`, channelId: target.channel.id };
-        }
         const message = validateProviderModel(target.channel, target.model.id);
         return message ? { message, channelId: target.channel.id } : null;
     }
@@ -341,7 +338,7 @@ export const channelWrites = createSettingsWriter(async (value: ModelChannel[]) 
 export async function loadChannelConfig() {
     const saved = await channels.load();
     const initial = saved === null ? await channels.save(defaultConfig.channels) : saved;
-    useConfigStore.setState((state) => ({ config: withChannels(state.config, initial.map(createModelChannel)) }));
+    useConfigStore.setState((state) => ({ config: withChannels(state.config, initial.map((item) => sanitizeChannelPublicConfig(createModelChannel(item)))) }));
     void importChannelFromUrl();
 }
 
@@ -376,9 +373,18 @@ async function importChannelFromUrl() {
 }
 
 export function updateChannels(value: ModelChannel[]) {
-    value = value.map(createModelChannel);
-    useConfigStore.setState((state) => ({ config: withChannels(state.config, value) }));
-    return channelWrites.save(value);
+    const normalized: ModelChannel[] = [];
+    for (const item of value) {
+        if (item.providerConfig !== undefined) {
+            const parsed = providerConfigSchema.safeParse(item.providerConfig);
+            if (!parsed.success) return Promise.reject(new StorageError("STORAGE_INVALID"));
+            normalized.push(createModelChannel({ ...item, providerConfig: parsed.data }));
+        } else {
+            normalized.push(createModelChannel(item));
+        }
+    }
+    useConfigStore.setState((state) => ({ config: withChannels(state.config, normalized) }));
+    return channelWrites.save(normalized);
 }
 
 function withChannels(config: AiConfig, channels: ModelChannel[]): AiConfig {

@@ -7,8 +7,8 @@ import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@infinite-canvas/plugin-sdk/ui/popover";
 import { cn } from "@infinite-canvas/plugin-sdk/ui/utils";
 import type { ModelCapability } from "@infinite-canvas/shared/models";
-import { findGroupModel, modelOptionLabel, modelOptionName, selectableModelsByCapability, type AiConfig } from "@workbench/stores/use-config-store";
-import { findProviderModel, providerModelSubtitle, useChannelProviderRevision } from "@workbench/lib/plugins/channel-providers";
+import { encodeGroupModel, findGroupModel, modelOptionLabel, modelOptionName, type AiConfig } from "@workbench/stores/use-config-store";
+import { buildProviderModelIndex, useChannelProviderRevision, type ProviderModelIndexEntry } from "@workbench/lib/plugins/channel-providers";
 
 type ModelPickerProps = {
     id?: string;
@@ -33,15 +33,49 @@ export function ModelPicker({ id, config, value, onChange, capability, className
     const [align, setAlign] = useState<"start" | "end">("start");
     const [search, setSearch] = useState("");
     const [activeIndex, setActiveIndex] = useState(0);
-    const options = useMemo(() => {
+    const providerIndex = useMemo(() => {
         void providerRevision;
-        return Array.from(new Set([...(config.channelMode === "local" && !capability ? [value] : []), ...selectableModelsByCapability(config, capability)].filter((model): model is string => Boolean(model))));
-    }, [capability, config, providerRevision, value]);
+        return buildProviderModelIndex(config.channels);
+    }, [config.channels, providerRevision]);
+    const options = useMemo(() => {
+        const standard = capability
+            ? config.channels.flatMap((channel) => channel.providerId ? [] : channel.groups.flatMap((group) => group.models.filter((model) => model.capability === capability).map((model) => encodeGroupModel(group.id, model.name))))
+            : config.models;
+        const providerOptions = [...providerIndex.values()]
+            .filter((entry) => !capability || entry.model.capability === capability)
+            .map((entry) => entry.value);
+        return Array.from(new Set([...(config.channelMode === "local" && !capability ? [value] : []), ...standard, ...providerOptions].filter((model): model is string => Boolean(model))));
+    }, [capability, config, providerIndex, value]);
+    const optionInfo = useMemo(() => {
+        const map = new Map<string, { displayName: string; subtitle: string; title: string }>();
+        for (const model of options) {
+            const entry = providerIndex.get(model);
+            if (entry) {
+                map.set(model, {
+                    displayName: entry.model.label,
+                    subtitle: entry.subtitle,
+                    title: `${entry.model.label}（${entry.subtitle}）`,
+                });
+            } else {
+                const displayName = modelOptionName(model);
+                const subtitle = standardProviderLabel(config, model);
+                map.set(model, {
+                    displayName,
+                    subtitle,
+                    title: modelOptionLabel(config, model),
+                });
+            }
+        }
+        return map;
+    }, [config, options, providerIndex]);
     const keyword = search.toLowerCase();
     const visibleOptions = useMemo(() => {
-        void providerRevision;
-        return keyword ? options.filter((model) => `${modelDisplayName(config, model)} ${modelProviderLabel(config, model)}`.toLowerCase().includes(keyword)) : options;
-    }, [config, keyword, options, providerRevision]);
+        if (!keyword) return options;
+        return options.filter((model) => {
+            const info = optionInfo.get(model);
+            return `${info?.displayName ?? modelOptionName(model)} ${info?.subtitle ?? ""}`.toLowerCase().includes(keyword);
+        });
+    }, [keyword, optionInfo, options]);
     const current = value || "";
     const selected = current && options.includes(current) ? current : "";
     const pickerPlaceholder = placeholder || "选择模型";
@@ -98,10 +132,10 @@ export function ModelPicker({ id, config, value, onChange, capability, className
                     )}
                     onMouseDown={(event) => event.stopPropagation()}
                     onPointerDown={(event) => event.stopPropagation()}
-                    title={selected ? modelOptionLabel(config, selected) : pickerPlaceholder}
+                    title={selected ? (optionInfo.get(selected)?.title ?? modelOptionLabel(config, selected)) : pickerPlaceholder}
                 >
                     <ModelIcon model={selected} />
-                    <span className="min-w-0 flex-1 truncate text-left">{selected ? modelDisplayName(config, selected) : current ? "请先选择模型" : pickerPlaceholder}</span>
+                    <span className="min-w-0 flex-1 truncate text-left">{selected ? (optionInfo.get(selected)?.displayName ?? modelOptionName(selected)) : current ? "请先选择模型" : pickerPlaceholder}</span>
                     <ChevronDownIcon className="pointer-events-none size-4 text-muted-foreground" />
                 </button>
             </PopoverTrigger>
@@ -159,33 +193,27 @@ export function ModelPicker({ id, config, value, onChange, capability, className
                         >
                             <ModelIcon model={model} />
                             <span className="min-w-0 flex-1">
-                                <span className="block truncate">{modelDisplayName(config, model)}</span>
-                                {modelProviderLabel(config, model) ? <span className="block truncate text-xs text-muted-foreground">{modelProviderLabel(config, model)}</span> : null}
+                                <span className="block truncate">{optionInfo.get(model)?.displayName ?? modelOptionName(model)}</span>
+                                {optionInfo.get(model)?.subtitle ? <span className="block truncate text-xs text-muted-foreground">{optionInfo.get(model)?.subtitle}</span> : null}
                             </span>
                             {model === current ? <CheckIcon className="size-4 shrink-0" /> : null}
                         </button>
                     ))}
-                    {visibleOptions.length ? null : <div className="px-2 py-3 text-sm text-muted-foreground">{options.length ? "没有匹配的模型" : emptyModelLabel(config, capability)}</div>}
+                    {visibleOptions.length ? null : <div className="px-2 py-3 text-sm text-muted-foreground">{options.length ? "没有匹配的模型" : emptyModelLabel(config, providerIndex, capability)}</div>}
                 </div>
             </PopoverContent>
         </Popover>
     );
 }
 
-function emptyModelLabel(config: AiConfig, capability?: ModelCapability) {
+function emptyModelLabel(config: AiConfig, providerIndex: ReadonlyMap<string, ProviderModelIndexEntry>, capability?: ModelCapability) {
     const label = capability ? modelCapabilityLabels[capability] : "";
-    const hasAny = selectableModelsByCapability(config).length > 0;
+    const hasAny = config.models.length > 0 || providerIndex.size > 0;
     if (capability && hasAny) return `请先在渠道里为${label}指定模型`;
     return hasAny ? `暂无匹配的${label}模型` : "请先到配置里添加渠道和模型";
 }
 
-function modelDisplayName(config: AiConfig, model: string) {
-    return findProviderModel(config.channels, model)?.model?.label ?? modelOptionName(model);
-}
-
-function modelProviderLabel(config: AiConfig, model: string) {
-    const subtitle = providerModelSubtitle(config.channels, model);
-    if (subtitle !== null) return subtitle;
+function standardProviderLabel(config: AiConfig, model: string) {
     const found = findGroupModel(config, model);
     return found ? `${found.channel.name}-${found.group.name}` : "";
 }

@@ -136,6 +136,12 @@ test("内置扩展点按固定作用域校验贡献", () => {
     }).success, false);
     assert.equal(channelProviders.schema.safeParse({
         title: "错误鉴权",
+        authMode: "required",
+        listModels: () => [],
+        Editor: Page,
+    }).success, false);
+    assert.equal(channelProviders.schema.safeParse({
+        title: "非法鉴权",
         authMode: "invalid",
         listModels: () => [],
         Editor: Page,

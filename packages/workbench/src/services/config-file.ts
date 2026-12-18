@@ -1,3 +1,4 @@
+import { channelsSchema, sanitizeChannelPublicConfig } from "@infinite-canvas/shared/channels";
 import type { ObjectStorageConfig } from "@infinite-canvas/shared/object-storage";
 import { defaultWorkspaceConfig, workspaceConfigSchema, type WorkspaceConfig } from "@infinite-canvas/shared/workspace-config";
 import { workspaceConfig } from "./workspace-config/runtime";
@@ -30,7 +31,8 @@ export async function exportAppConfig() {
     const { syncConnections, objectStorage } = await workspaceConfig.load() ?? defaultWorkspaceConfig;
     const { sources, schedule } = usePromptSourceStore.getState();
     const { scripts, removedBuiltinIds } = useCallScriptStore.getState();
-    const data: AppConfigFile = { app: "infinite-canvas", version: 7, exportedAt: new Date().toISOString(), config, callScripts: { scripts, removedBuiltinIds }, syncConnections, objectStorage, promptSources: { sources, schedule } };
+    const sanitizedConfig: AiConfig = { ...config, channels: config.channels.map(sanitizeChannelPublicConfig) };
+    const data: AppConfigFile = { app: "infinite-canvas", version: 7, exportedAt: new Date().toISOString(), config: sanitizedConfig, callScripts: { scripts, removedBuiltinIds }, syncConnections, objectStorage, promptSources: { sources, schedule } };
     saveAs(new Blob([JSON.stringify(data, null, 2)], { type: "application/json;charset=utf-8" }), "infinite-canvas-config.json");
 }
 
@@ -43,8 +45,9 @@ export async function importAppConfig(file: File) {
     }
     if (data.app !== "infinite-canvas" || data.version !== 7 || !data.config || !data.syncConnections || !data.objectStorage || !data.promptSources || !Array.isArray(data.callScripts?.scripts) || !Array.isArray(data.callScripts.removedBuiltinIds)) throw new Error("配置文件格式不正确");
     const workspace = workspaceConfigSchema.safeParse({ syncConnections: data.syncConnections, objectStorage: data.objectStorage });
-    if (!workspace.success) throw new Error("配置文件格式不正确");
-    const config = data.config;
+    const parsedChannels = channelsSchema.safeParse(data.config.channels);
+    if (!workspace.success || !parsedChannels.success) throw new Error("配置文件格式不正确");
+    const config = { ...data.config, channels: parsedChannels.data };
     await Promise.all([channelWrites.flush(), workspaceConfigWrites.flush()]);
     const { scripts, removedBuiltinIds } = data.callScripts;
     await updateCallScripts(() => ({ scripts, removedBuiltinIds }));

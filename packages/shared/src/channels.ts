@@ -74,9 +74,72 @@ export function modelConnectionFingerprint(token: string, channel: ModelChannel,
     return sha256(new TextEncoder().encode(JSON.stringify([token, channel.id, channel.baseUrl, group.id, group.apiKey])).buffer);
 }
 
-const providerConfigSchema = z.custom<Record<string, unknown>>(
-    (value) => value !== null && typeof value === "object" && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null),
-).pipe(z.record(pluginJsonSchema));
+const SENSITIVE_SINGLE_WORDS = new Set([
+    "token", "secret", "password", "passwd", "credential", "credentials", "authorization", "cookie",
+]);
+const SENSITIVE_WORD_PAIRS = new Set([
+    "apikey", "privatekey", "accesskey", "sessionkey", "clientsecret", "bearertoken", "refreshtoken", "idtoken",
+]);
+
+function configKeyWords(key: string) {
+    return key
+        .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(Boolean);
+}
+
+/** 递归检测公开配置键名是否命中敏感凭据模式；放行 authMode/authType 等公开元数据键。 */
+export function isSensitiveProviderConfigKey(key: string): boolean {
+    const compact = key.replace(/[_-]+/g, "").toLowerCase();
+    if (SENSITIVE_SINGLE_WORDS.has(compact) || SENSITIVE_WORD_PAIRS.has(compact)) return true;
+    const words = configKeyWords(key);
+    if (words.some((word) => SENSITIVE_SINGLE_WORDS.has(word))) return true;
+    for (let i = 0; i < words.length - 1; i++) {
+        if (SENSITIVE_WORD_PAIRS.has(words[i] + words[i + 1])) return true;
+    }
+    return false;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value) && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
+}
+
+export function hasSensitiveProviderConfig(value: unknown): boolean {
+    if (Array.isArray(value)) return value.some(hasSensitiveProviderConfig);
+    if (!isPlainObject(value)) return false;
+    for (const [key, item] of Object.entries(value)) {
+        if (isSensitiveProviderConfigKey(key) || hasSensitiveProviderConfig(item)) return true;
+    }
+    return false;
+}
+
+function sanitizeProviderValue(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(sanitizeProviderValue);
+    if (!isPlainObject(value)) return value;
+    const next: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value)) {
+        if (isSensitiveProviderConfigKey(key)) continue;
+        next[key] = sanitizeProviderValue(item);
+    }
+    return next;
+}
+
+/** 纵深防御过滤：剥离任何嵌套敏感键名，完整保留所有合法非敏感公开配置（含停用/未知插件）。 */
+export function sanitizeProviderConfig(config: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+    if (config === undefined) return undefined;
+    if (!isPlainObject(config)) return undefined;
+    return sanitizeProviderValue(config) as Record<string, unknown>;
+}
+
+export function sanitizeChannelPublicConfig(channel: ModelChannel): ModelChannel {
+    if (channel.providerConfig === undefined) return channel;
+    return { ...channel, providerConfig: sanitizeProviderConfig(channel.providerConfig) };
+}
+
+export const providerConfigSchema = z.custom<Record<string, unknown>>(isPlainObject)
+    .pipe(z.record(pluginJsonSchema))
+    .refine((value) => !hasSensitiveProviderConfig(value), { message: "providerConfig 不能包含敏感凭据字段" });
 
 export const channelsSchema = z.array(z.object({
     id: z.string(), name: z.string(), baseUrl: z.string(),

@@ -148,6 +148,30 @@ export function listSelectableProviderModels(channels: readonly ModelChannel[], 
     });
 }
 
+export type ProviderModelIndexEntry = {
+    value: string;
+    channel: ModelChannel;
+    model: ChannelProviderModel;
+    subtitle: string;
+};
+
+export function buildProviderModelIndex(channels: readonly ModelChannel[]): ReadonlyMap<string, ProviderModelIndexEntry> {
+    const index = new Map<string, ProviderModelIndexEntry>();
+    for (const channel of channels) {
+        if (!channel.providerId) continue;
+        for (const model of listProviderModels(channel)) {
+            const value = encodeProviderModel(channel.id, model.id);
+            index.set(value, {
+                value,
+                channel,
+                model,
+                subtitle: model.groupLabel ? `${channel.name} · ${model.groupLabel}` : channel.name,
+            });
+        }
+    }
+    return index;
+}
+
 export function findProviderModel(channels: readonly ModelChannel[], value: string) {
     const decoded = decodeProviderModel(value);
     if (!decoded) return undefined;
@@ -195,9 +219,10 @@ export async function executeProviderImages(
     if (!entry.value.generateImages) throw new ModelExecutionError("MODEL_FAILED", `渠道「${channel.name}」不支持图片生成。`);
     const signal = execution?.signal ? AbortSignal.any([entry.signal, execution.signal]) : entry.signal;
     signal.throwIfAborted();
+    let settled = false;
     const onProgress = execution?.onProgress
         ? (progress: ChannelExecutionProgress) => {
-            if (signal.aborted) return;
+            if (settled || signal.aborted) return;
             try { execution.onProgress?.(progress); } catch (error) { console.error(`[plugins] ${entry.pluginId} ${entry.id} onProgress failed`, error); }
         }
         : undefined;
@@ -229,5 +254,7 @@ export async function executeProviderImages(
         if (error instanceof ModelExecutionError || error instanceof PluginError) throw error;
         const message = error instanceof Error && error.message.trim() ? error.message.trim() : undefined;
         throw new ModelExecutionError("MODEL_FAILED", message);
+    } finally {
+        settled = true;
     }
 }

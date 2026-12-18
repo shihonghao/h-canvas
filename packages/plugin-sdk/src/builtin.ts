@@ -57,7 +57,7 @@ export const channelProviders = point<PluginChannelProvider>("channel-providers"
     description: z.string().optional(),
     icon: z.unknown().optional(),
     createDefaultChannel: callback.optional(),
-    authMode: z.enum(["required", "optional", "managed"]),
+    authMode: z.enum(["optional", "managed"]),
     listModels: callback,
     subscribe: callback.optional(),
     validateModel: callback.optional(),

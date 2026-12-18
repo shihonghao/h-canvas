@@ -6,7 +6,7 @@ import { Plus, Trash2 } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@infinite-canvas/plugin-sdk/ui/select";
 import { toast } from "sonner";
-import type { ModelChannel } from "@infinite-canvas/shared/channels";
+import { providerConfigSchema, type ModelChannel } from "@infinite-canvas/shared/channels";
 import { createModelChannel, createModelGroup, normalizeChannelModels, updateChannels, useConfigStore } from "@workbench/stores/use-config-store";
 import { workbenchMessageOptions } from "@workbench/components/ui/sonner";
 import { isChannelVisible, listActiveChannelProviders, useChannelProviderRevision } from "@workbench/lib/plugins/channel-providers";
@@ -44,12 +44,18 @@ export function ConfigChannels({ signal }: { signal: AbortSignal }) {
         let defaults: Partial<Pick<ModelChannel, "name" | "baseUrl" | "providerConfig">> | undefined;
         try { defaults = provider.value.createDefaultChannel?.(); }
         catch (error) { console.error(`[plugins] ${provider.pluginId} ${provider.id} createDefaultChannel failed`, error); }
+        let safeConfig: Record<string, unknown> | undefined;
+        if (defaults?.providerConfig !== undefined) {
+            const parsed = providerConfigSchema.safeParse(defaults.providerConfig);
+            if (parsed.success) safeConfig = parsed.data;
+            else console.error(`[plugins] ${provider.pluginId} ${provider.id} rejected invalid or sensitive default providerConfig`, parsed.error);
+        }
         const all = useConfigStore.getState().config.channels;
         const channel = createModelChannel({
             name: defaults?.name || provider.value.title,
             baseUrl: defaults?.baseUrl ?? "",
             providerId: provider.id,
-            ...(defaults?.providerConfig !== undefined ? { providerConfig: defaults.providerConfig } : {}),
+            ...(safeConfig !== undefined ? { providerConfig: safeConfig } : {}),
             groups: [],
         });
         saveChannels([...all, channel]);

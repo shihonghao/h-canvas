@@ -3,7 +3,7 @@ import { channelProviders } from "@infinite-canvas/plugin-sdk/builtin";
 import { readonlySnapshot } from "@infinite-canvas/plugin-sdk/readonly-snapshot";
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 import { PluginScope } from "@infinite-canvas/plugin-sdk/scope";
-import type { ModelChannel } from "@infinite-canvas/shared/channels";
+import { providerConfigSchema, type ModelChannel } from "@infinite-canvas/shared/channels";
 import { workspaceBinding } from "@workbench/lib/plugins/registry";
 import { getPluginContributions } from "@workbench/lib/plugins/runtime";
 import { usePluginStore } from "@workbench/stores/use-plugin-store";
@@ -48,7 +48,14 @@ export function PluginChannelEditor({ channel, signal, onChange, onCloseSettings
         const safePatch: Partial<Pick<ModelChannel, "name" | "baseUrl" | "providerConfig">> = {};
         if (typeof patch.name === "string") safePatch.name = patch.name;
         if (typeof patch.baseUrl === "string") safePatch.baseUrl = patch.baseUrl;
-        if (patch.providerConfig !== undefined) safePatch.providerConfig = patch.providerConfig;
+        if (patch.providerConfig !== undefined) {
+            const parsed = providerConfigSchema.safeParse(patch.providerConfig);
+            if (!parsed.success) {
+                console.error(`[plugins] ${provider.ctx.id} ${provider.entry.id} rejected invalid or sensitive providerConfig`, parsed.error);
+                return;
+            }
+            safePatch.providerConfig = parsed.data;
+        }
         onChange(safePatch);
     };
     const handleClose = () => {

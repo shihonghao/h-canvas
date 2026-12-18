@@ -1,18 +1,26 @@
-import type { ModelChannel } from "@infinite-canvas/shared/channels";
+import { providerConfigSchema, sanitizeChannelPublicConfig, type ModelChannel } from "@infinite-canvas/shared/channels";
 import { StorageError } from "@infinite-canvas/shared/storage-data";
 import type { FsStorage } from "../storage/fs-storage.js";
 
 export function publicChannels(channels: ModelChannel[]): ModelChannel[] {
-    return channels.map((channel) => ({ ...channel, groups: channel.groups.map((group) => ({ ...group, apiKey: "", hasApiKey: Boolean(group.apiKey) })) }));
+    return channels.map((channel) => sanitizeChannelPublicConfig({
+        ...channel,
+        groups: channel.groups.map((group) => ({ ...group, apiKey: "", hasApiKey: Boolean(group.apiKey) })),
+    }));
 }
 
 export async function saveChannels(storage: FsStorage, channels: ModelChannel[], clientId: string) {
     const previous = await storage.read<ModelChannel[]>("privateChannels", "channels");
-    const value = channels.map((channel) => ({ ...channel, groups: channel.groups.map((group) => {
-        const saved = previous?.value?.find((item) => item.id === channel.id)?.groups.find((item) => item.id === group.id);
-        if (!group.apiKey && group.hasApiKey && !saved?.apiKey) throw new StorageError("STORAGE_INVALID");
-        return { ...group, apiKey: group.apiKey || (group.hasApiKey ? saved!.apiKey : ""), hasApiKey: undefined };
-    }) }));
+    const value = channels.map((channel) => {
+        if (channel.providerConfig !== undefined && !providerConfigSchema.safeParse(channel.providerConfig).success) {
+            throw new StorageError("STORAGE_INVALID");
+        }
+        return { ...channel, groups: channel.groups.map((group) => {
+            const saved = previous?.value?.find((item) => item.id === channel.id)?.groups.find((item) => item.id === group.id);
+            if (!group.apiKey && group.hasApiKey && !saved?.apiKey) throw new StorageError("STORAGE_INVALID");
+            return { ...group, apiKey: group.apiKey || (group.hasApiKey ? saved!.apiKey : ""), hasApiKey: undefined };
+        }) };
+    });
     await storage.save("privateChannels", "channels", value, clientId);
     return { channels: publicChannels(value) };
 }

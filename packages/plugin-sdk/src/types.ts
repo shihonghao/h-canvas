@@ -542,8 +542,8 @@ export type PluginChannelProvider = {
     icon?: ReactNode;
     /** 新建该类型渠道时的初始非敏感字段。 */
     createDefaultChannel?: () => Partial<Pick<ModelChannel, "name" | "baseUrl" | "providerConfig">>;
-    /** 鉴权模式：required 要求渠道密钥；optional 允许免鉴权；managed 由插件自行管理鉴权。 */
-    authMode: "required" | "optional" | "managed";
+    /** 鉴权模式：optional 允许免鉴权；managed 由插件在内存中自行管理鉴权并通过 validateModel 校验。 */
+    authMode: "optional" | "managed";
     /** 同步返回当前渠道的可用模型列表，配合 subscribe 驱动刷新。 */
     listModels: (channel: ReadonlySnapshot<ModelChannel>) => readonly ChannelProviderModel[];
     /** 订阅插件内模型目录变更，触发宿主模型选择器与设置面板刷新。 */
