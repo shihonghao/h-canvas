@@ -92,6 +92,7 @@ const {
     listActiveChannelProviders,
     providerModelSubtitle,
     subscribeChannelProviders,
+    supportsNegativePrompt,
 } = await import("../src/lib/plugins/channel-providers");
 const {
     createModelChannel,
@@ -686,10 +687,33 @@ test("痛点 1/3/5 + S1：ConfigChannels 单点/下拉、停用隐藏/恢复、M
     assert.equal(selectableModelsByCapability(cfg, "image").includes(selectedVal), false);
 });
 
+test("负面提示词能力只接受当前图片模型声明的布尔 true", async (t) => {
+    const plugin = registerMockProvider("negative-test", "negative-test:provider", {
+        title: "能力测试",
+        authMode: "managed",
+        listModels: () => [
+            { id: "yes", label: "A", capability: "image", supportsNegativePrompt: true },
+            { id: "old", label: "B", capability: "image" },
+            { id: "bad", label: "C", capability: "image", supportsNegativePrompt: "true" as unknown as boolean },
+            { id: "other", label: "D", capability: "text", supportsNegativePrompt: true },
+        ],
+        Editor: () => null,
+    });
+    t.after(() => plugin.cleanup());
+    await plugin.activate();
+    const ch = createModelChannel({ id: "negative", name: "能力测试", providerId: "negative-test:provider", groups: [] });
+    for (const id of ["yes", "old", "bad", "other", "missing"]) {
+        assert.equal(supportsNegativePrompt([ch], encodeProviderModel(ch.id, id)), id === "yes");
+    }
+    assert.equal(supportsNegativePrompt([ch], "standard"), false);
+});
+
 test("痛点 4（执行层）+ G4 + G5：双适配器 storageKey 读取、HTTP/Browser 取消、多槽严格隔离、settled 闸门与 token 防误清", async (t) => {
     await memoryStorage.images.setItem("image:ref-stored", new Blob(["fake-png-bytes"], { type: "image/png" }));
     let capturedOnProgress: ((p: ChannelExecutionProgress) => void) | undefined;
     let lastImages: string[] = [];
+    let acceptsNegative = false;
+    let negativeSent = false;
     let hang = false;
     let abortSeen = false;
     let hangStarted = deferred<void>();
@@ -697,9 +721,10 @@ test("痛点 4（执行层）+ G4 + G5：双适配器 storageKey 读取、HTTP/B
     const plugin = registerMockProvider("exec-g45", "exec-g45:provider", {
         title: "双端执行引擎",
         authMode: "managed",
-        listModels: () => [{ id: "m-img", label: "原生图生图", capability: "image", groupLabel: "图生图" }],
+        listModels: () => [{ id: "m-img", label: "原生图生图", capability: "image", groupLabel: "图生图", supportsNegativePrompt: acceptsNegative }],
         Editor: () => null,
         generateImages: async (input) => {
+            negativeSent = Object.hasOwn(input, "negativePrompt");
             lastImages = input.images;
             capturedOnProgress = input.onProgress;
             input.onProgress?.({ phase: "running", label: "采样中", percent: 50 });
@@ -725,14 +750,19 @@ test("痛点 4（执行层）+ G4 + G5：双适配器 storageKey 读取、HTTP/B
     // 1. Browser 与 HTTP 适配器均能解析 storageKey 为 data:image/png;base64,...
     const browserAdapter = createBrowserModels();
     const receivedProgress: ChannelExecutionProgress[] = [];
-    const res1 = await browserAdapter.generateImages({ call, prompt: "p", images: [{ storageKey: "image:ref-stored" }], options: { count: 1 } }, { onProgress: (p) => receivedProgress.push(p) });
+    const res1 = await browserAdapter.generateImages({ call, prompt: "p", negativePrompt: "hidden", images: [{ storageKey: "image:ref-stored" }], options: { count: 1 } }, { onProgress: (p) => receivedProgress.push(p) });
     assert.deepEqual(res1, [PNG_DATA_URL]);
+    assert.equal(negativeSent, false);
     assert.match(lastImages[0], /^data:image\/png;base64,/);
     assert.equal(receivedProgress.length, 1);
 
     // G5：正常完成后再次调用保存的 onProgress 迟到回调 -> settled 闸门拦截，不再写入
     capturedOnProgress?.({ phase: "running", label: "迟到回调", percent: 73 });
     assert.equal(receivedProgress.length, 1);
+
+    acceptsNegative = true;
+    await browserAdapter.generateImages({ call, prompt: "p", negativePrompt: "", images: [{ storageKey: "image:ref-stored" }], options: { count: 1 } });
+    assert.equal(negativeSent, true);
 
     // S2：Browser 适配器中途取消直测（使用确定性开始信号替代固定 setTimeout）
     hang = true;
@@ -1614,6 +1644,7 @@ test("D1 真实面板卸载/切焦点回归：已有图图生图切焦点与关�
 
     // --- 1. 已有图节点在真实 CanvasNodePromptPanel 点击「生成」-> setDialogNodeId(rootId) 卸载源面板并中止源面板作用域，但图生图请求不被中止且成功写入新输出节点 ---
     await act(async () => { triggerDialogNodeId("d1-src-img"); });
+    assert.equal(mounted.container.querySelectorAll((el) => el.getAttribute("aria-label") === "负面提示词").length, 0);
     const srcPanelSignal = currentPanel!.signal;
     assert.equal(srcPanelSignal.aborted, false);
     const i2iStarted = deferred<void>();
@@ -1775,12 +1806,14 @@ test("D2 报错保留与单 Toast 回归：生图与单图重试失败均保留�
     await memoryStorage.images.setItem("image:d2-orig", new Blob([Buffer.from(PNG_DATA_URL.split(",")[1], "base64")], { type: "image/png" }));
 
     let nextErrorMessage = "本地等待超时，远端可能仍运行，请查服务端，勿重复提交 · ID mock-prompt-1";
+    const negatives: (string | undefined)[] = [];
     const providerPlugin = registerMockProvider("d2-engine", "d2-engine:provider", {
         title: "D2 异常测试引擎",
         authMode: "managed",
-        listModels: () => [{ id: "wf-err", label: "异常测试流", capability: "image", groupLabel: "文生图" }],
+        listModels: () => [{ id: "wf-err", label: "异常测试流", capability: "image", groupLabel: "文生图", supportsNegativePrompt: true }],
         Editor: () => null,
-        generateImages: async () => {
+        generateImages: async (input) => {
+            negatives.push(input.negativePrompt);
             throw new ModelExecutionError("MODEL_FAILED", nextErrorMessage);
         },
     });
@@ -1800,7 +1833,7 @@ test("D2 报错保留与单 Toast 回归：生图与单图重试失败均保留�
         position: { x: 100, y: 100 },
         width: 320,
         height: 320,
-        metadata: { model: provModel, composerContent: "测试超时报错" },
+        metadata: { model: provModel, composerContent: "测试超时报错", negativePrompt: "exclude-A" },
     };
     const srcNode: CanvasNodeData = {
         id: "d2-src",
@@ -1809,7 +1842,7 @@ test("D2 报错保留与单 Toast 回归：生图与单图重试失败均保留�
         position: { x: 100, y: 500 },
         width: 320,
         height: 320,
-        metadata: { storageKey: "image:d2-orig", status: "success", model: provModel, composerContent: "测试缺节点报错" },
+        metadata: { storageKey: "image:d2-orig", status: "success", model: provModel, composerContent: "测试缺节点报错", negativePrompt: "exclude-B" },
     };
 
     const { session } = createCanvasSessionFixture("proj-d2-errors", [blankNode, srcNode]);
@@ -1875,6 +1908,7 @@ test("D2 报错保留与单 Toast 回归：生图与单图重试失败均保留�
 
     // --- 1. 空白图片节点经真实 CanvasNodePromptPanel 生图超时失败 -> 保留精确文案与 prompt_id，且仅 1 次 Toast ---
     await act(async () => { triggerDialogNodeId("d2-blank"); });
+    assert.equal(mounted.container.querySelectorAll((el) => el.getAttribute("aria-label") === "负面提示词").length, 1);
     const genBtn = mounted.container.querySelectorAll((el) => el.tagName === "BUTTON" && el.getAttribute("aria-label") === "生成")[0];
     assert.ok(genBtn);
     await act(async () => { genBtn.click(); });
@@ -1899,6 +1933,7 @@ test("D2 报错保留与单 Toast 回归：生图与单图重试失败均保留�
     await flushMicrotasks();
 
     const i2iFailed = session.getSnapshot().nodes.find((n) => n.id === i2iOutId)!;
+    assert.equal(i2iFailed.metadata?.negativePrompt, "exclude-B");
     assert.equal(i2iFailed.metadata?.errorDetails, "缺少工作流依赖：节点 MissingCustomNodeXYZ，请检查服务环境");
     assert.deepEqual(toastCalls, ["缺少工作流依赖：节点 MissingCustomNodeXYZ，请检查服务环境"]);
 
@@ -1923,6 +1958,7 @@ test("D2 报错保留与单 Toast 回归：生图与单图重试失败均保留�
     await flushMicrotasks();
 
     const retriedFailed = session.getSnapshot().nodes.find((n) => n.id === "d2-blank")!;
+    assert.deepEqual(negatives, ["exclude-A", "exclude-B", "exclude-A"]);
     assert.equal(retriedFailed.metadata?.errorDetails, "执行失败，请检查节点 7 · ID mock-prompt-retry-7");
     assert.equal(retriedFailed.metadata?.images?.[0]?.errorDetails, "执行失败，请检查节点 7 · ID mock-prompt-retry-7");
     assert.deepEqual(toastCalls, ["执行失败，请检查节点 7 · ID mock-prompt-retry-7"]);

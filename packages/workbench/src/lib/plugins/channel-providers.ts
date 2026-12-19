@@ -211,6 +211,11 @@ export function findProviderModel(channels: readonly ModelChannel[], value: stri
     return { channel, provider, model, modelId: decoded.modelId };
 }
 
+export function supportsNegativePrompt(channels: readonly ModelChannel[], value: string) {
+    const model = findProviderModel(channels, value)?.model;
+    return model?.capability === "image" && model.supportsNegativePrompt === true;
+}
+
 export function providerModelSubtitle(channels: readonly ModelChannel[], value: string) {
     const target = findProviderModel(channels, value);
     if (!target?.provider || !target.model) return null;
@@ -235,6 +240,7 @@ export async function executeProviderImages(
     request: {
         call: ModelCall;
         prompt: string;
+        negativePrompt?: string;
         images: string[];
         options: ChannelProviderImageInput["options"];
     },
@@ -261,6 +267,8 @@ export async function executeProviderImages(
                 channel: readonlySnapshot(channel),
                 modelId: request.call.model,
                 prompt: request.prompt,
+                ...(typeof request.negativePrompt === "string" && supportsNegativePrompt(channels, encodeProviderModel(channel.id, request.call.model))
+                    ? { negativePrompt: request.negativePrompt } : {}),
                 systemPrompt: request.call.systemPrompt || undefined,
                 images: request.images,
                 options: request.options,

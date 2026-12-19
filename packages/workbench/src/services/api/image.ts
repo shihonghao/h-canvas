@@ -59,11 +59,13 @@ function resolveRequestSize(size: string) {
     throw new Error("图像尺寸格式不支持，请使用 auto、9:16 或 1024x1024");
 }
 
-export async function requestEdit(config: AiConfig, prompt: string, references: ReferenceImage[], options?: ModelRequestOptions) {
+type ImageRequestOptions = ModelRequestOptions & { negativePrompt?: string };
+
+export async function requestEdit(config: AiConfig, prompt: string, references: ReferenceImage[], options?: ImageRequestOptions) {
     return requestGeneration(config, buildImageReferencePromptText(prompt, references), options, references);
 }
 
-export async function requestGeneration(config: AiConfig, prompt: string, options?: ModelRequestOptions, references: ReferenceImage[] = []) {
+export async function requestGeneration(config: AiConfig, prompt: string, options?: ImageRequestOptions, references: ReferenceImage[] = []) {
     await Promise.all([callScriptsReady, channelWrites.flush()]);
     const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
     const dimensions = parseImageDimensions(config.size);
@@ -71,6 +73,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
     const resolution = dimensions ? Object.keys(imageSizePresets).find((scale) => Object.values(imageSizePresets[scale]).includes(config.size))?.toUpperCase() : undefined;
     const result = await models.generateImages({
         call: requestConfig,
+        ...(requestConfig.providerId && options?.negativePrompt !== undefined ? { negativePrompt: options.negativePrompt } : {}),
         prompt: config.systemPrompt ? `${config.systemPrompt}\n\n${prompt}` : prompt,
         images: references.map((image) => ({ url: image.url || image.dataUrl, storageKey: image.storageKey })),
         options: {

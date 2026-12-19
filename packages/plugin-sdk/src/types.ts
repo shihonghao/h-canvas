@@ -502,6 +502,8 @@ export type ChannelProviderModel = {
     capability: ModelCapability;
     /** 可选分类或用途说明，用于模型选择器副标题展示。 */
     groupLabel?: string;
+    /** 图片模型显式启用负面提示词，缺省关闭。 */
+    supportsNegativePrompt?: boolean;
 };
 
 export type ChannelExecutionProgress = {
@@ -525,6 +527,7 @@ export type ChannelProviderImageInput = {
     channel: ReadonlySnapshot<ModelChannel>;
     modelId: string;
     prompt: string;
+    negativePrompt?: string;
     systemPrompt?: string;
     /** 参考图列表（dataURL 或可读取 URL）。 */
     images: string[];

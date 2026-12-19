@@ -44,6 +44,7 @@ export function isWebVideoTaskOwner(projectId: string, node: { readonly id: stri
 export const nodeMetadataSchema = z.object({
     content: z.string().optional(),
     composerContent: z.string().optional(),
+    negativePrompt: z.string().optional(),
     prompt: z.string().optional(),
     status: nodeStatusSchema.optional(),
     errorDetails: z.string().optional(),

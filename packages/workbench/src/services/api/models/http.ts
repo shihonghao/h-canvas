@@ -232,7 +232,7 @@ export function createHttpModels(): ModelAdapter {
         async generateImages(request, options) {
             if (request.call.providerId) {
                 const images = await readProviderImages(request.images, options?.signal);
-                return executeProviderImages(useConfigStore.getState().config.channels, { call: request.call, prompt: request.prompt, images, options: request.options }, { signal: options?.signal, onProgress: options?.onProgress });
+                return executeProviderImages(useConfigStore.getState().config.channels, { ...request, images }, { signal: options?.signal, onProgress: options?.onProgress });
             }
             const images = await Promise.all(request.images.map((image) => source(image, "images", options?.signal)));
             return (await execute<ModelAsset[]>("image", request.call, { prompt: request.prompt, images, options: request.options }, options)).map(modelAssetUrl);

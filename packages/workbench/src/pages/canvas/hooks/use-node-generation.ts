@@ -20,7 +20,7 @@ import { getNodeDefinition, getNodeDefinitionSignal, getNodeSpec, readNodeResour
 import { registerCanvasNodeAsset } from "@workbench/lib/canvas/register-canvas-asset";
 import { useCanvasTasks } from "../use-canvas-tasks";
 import { models } from "@workbench/services/api/models/runtime";
-import { isProviderModelValue } from "@workbench/lib/plugins/channel-providers";
+import { isProviderModelValue, supportsNegativePrompt } from "@workbench/lib/plugins/channel-providers";
 import { requestEdit, requestGeneration, requestImageQuestion } from "@workbench/services/api/image";
 import { requestAudioGeneration } from "@workbench/services/api/audio";
 import { createVideoGenerationTask, isVideoTaskFailed, resolveGeneratedVideo, videoChannelFingerprint, waitForVideoGenerationTask } from "@workbench/services/api/video";
@@ -448,6 +448,8 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 throw new ModelExecutionError("MODEL_CONFIG_MISSING");
             }
 
+            const negative = mode === "image" && supportsNegativePrompt(generationConfig.channels, generationConfig.model)
+                ? { negativePrompt: sourceNode.metadata?.negativePrompt } : {};
             const sourceNodeDefinitionSignal = getNodeDefinitionSignal(sourceNode.type);
             // useBuiltinPanel.writeBackToSelf reuses built-in generation while writing the result back to the plugin node.
             // Image mode currently supports display-only nodes such as panoramas, with a useBuiltinPanel.promptPrefix.
@@ -478,9 +480,10 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                         taskOptions: task.options,
                     });
                     cleanupProgress = req.cleanup;
+                    const imageOptions = { ...req.options, ...negative };
                     const image = refs.length
-                        ? await requestEdit({ ...imageConfig, count: "1" }, context.prompt, refs, req.options).then((items) => items[0])
-                        : await requestGeneration({ ...imageConfig, count: "1" }, context.prompt, req.options).then((items) => items[0]);
+                        ? await requestEdit({ ...imageConfig, count: "1" }, context.prompt, refs, imageOptions).then((items) => items[0])
+                        : await requestGeneration({ ...imageConfig, count: "1" }, context.prompt, imageOptions).then((items) => items[0]);
                     const applied = await applyImageResult({ nodeId, signal: controller.signal, taskId: req.options.taskId }, image.dataUrl, (prev, uploaded) => {
                         if (getNodeDefinition(sourceNode.type) !== definition) throw new PluginError("PLUGIN_INACTIVE");
                         return prev.map((node) => node.id === nodeId && node.type === sourceNode.type ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded), prompt: scene, model: generationConfig.model, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node);
@@ -551,6 +554,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     const imageIds = Array.from({ length: count }, () => nanoid());
                     begin({
                         ...generationMetadata,
+                        ...negative,
                         images: imageIds.map((id) => ({ id, status: NODE_STATUS_LOADING, content: "", naturalWidth: 0, naturalHeight: 0, bytes: 0, mimeType: "" })),
                         primaryImageId: undefined,
                     });
@@ -581,9 +585,10 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                             try {
                                 check();
                                 signal.throwIfAborted();
+                                const imageOptions = { ...options, ...negative };
                                 const image = referenceImages.length
-                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, options).then((items) => items[0])
-                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, options).then((items) => items[0]);
+                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, imageOptions).then((items) => items[0])
+                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, imageOptions).then((items) => items[0]);
                                 const applied = await applyImageResult({ nodeId: rootId, signal, taskId: options.taskId }, image.dataUrl, (prev, uploaded) => {
                                     const imageSize = fitNodeSize(uploaded.width, uploaded.height, imageConfig.width, imageConfig.height);
                                     const item: CanvasNodeImage = { id: imageId, status: NODE_STATUS_SUCCESS, content: uploaded.url ?? "", storageKey: uploaded.storageKey, naturalWidth: uploaded.width, naturalHeight: uploaded.height, bytes: uploaded.bytes, mimeType: uploaded.mimeType };
@@ -883,9 +888,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     taskOptions: task.options,
                 });
                 cleanupProgress = req.cleanup;
+                const imageOptions = supportsNegativePrompt(generationConfig.channels, generationConfig.model)
+                    ? { ...req.options, negativePrompt: node.metadata?.negativePrompt } : req.options;
                 const image = useReferenceImages
-                    ? await requestEdit(generationConfig, prompt, retryImages, req.options).then((items) => items[0])
-                    : await requestGeneration(generationConfig, prompt, req.options).then((items) => items[0]);
+                    ? await requestEdit(generationConfig, prompt, retryImages, imageOptions).then((items) => items[0])
+                    : await requestGeneration(generationConfig, prompt, imageOptions).then((items) => items[0]);
                 const applied = await applyImageResult({ nodeId: node.id, signal: controller.signal, taskId: req.options.taskId }, image.dataUrl, (prev, uploadedImage) => {
                     const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
                     const retryImage: CanvasNodeImage = {

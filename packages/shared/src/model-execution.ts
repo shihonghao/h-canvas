@@ -71,6 +71,7 @@ export type ModelTextEvent = { type: "text"; text: string };
 export type ImageModelRequest = {
     call: ModelCall;
     prompt: string;
+    negativePrompt?: string;
     images: ModelMediaInput[];
     options: { size?: string; ratio?: string; resolution?: string; quality?: string; count: number; background?: string };
 };

@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { ArrowUp, LoaderCircle, Maximize2, Square } from "lucide-react";
+import { Input } from "@infinite-canvas/plugin-sdk/ui/input";
+import { supportsNegativePrompt, useChannelProviderRevision } from "@workbench/lib/plugins/channel-providers";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@infinite-canvas/plugin-sdk/ui/tooltip";
 import { toast } from "sonner";
@@ -44,6 +46,7 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
     const connectedNodes = ctx.getUpstream();
     const mentionReferences = buildNodeMentionReferences(node, nodes, ctx.getConnections(), ctx.scope);
     const globalConfig = useEffectiveConfig();
+    useChannelProviderRevision();
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const fixedRatio = mode === "image" ? getNodeDefinition(node.type)?.useBuiltinPanel?.imageAspectRatio : undefined;
@@ -116,6 +119,19 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
                 placeholder={promptPlaceholder}
             />
 
+            {mode === "image" && supportsNegativePrompt(config.channels, config.model) && (
+                <label className="mt-1 flex items-center gap-2 px-3 text-xs">
+                    <span className="shrink-0">负面提示词（可选）</span>
+                    <Input
+                        aria-label="负面提示词"
+                        className="h-7 min-w-0 flex-1 border-0 bg-transparent px-2 text-xs shadow-none"
+                        style={{ color: theme.node.text }}
+                        value={node.metadata?.negativePrompt ?? ""}
+                        placeholder="留空沿用模型默认值或原值"
+                        onChange={(event) => onConfigChange(node.id, { negativePrompt: event.target.value })}
+                    />
+                </label>
+            )}
             <div className="mt-2 flex min-w-0 items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
                     <Tooltip><TooltipTrigger asChild>
